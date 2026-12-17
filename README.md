@@ -66,3 +66,16 @@ python3 tools/inspect_j71_ipsw.py \
   /path/to/iPad_64bit_TouchID_ASTC_17.7.11_21H461_Restore.ipsw \
   --mac /path/to/UniversalMac_12.6_21G115_Restore.ipsw \
   --json work/j71-preflight.json
+```
+
+
+## 许可与归属
+本项目基于 Refract，遵循 GPL-3.0。
+
+上游版权与原作者：CelestialSayuki。
+
+J71 / T8010 适配分支由 ZhuFenY 维护。
+
+仓库不包含 Apple 固件；IPSW 不在 GPL 授权范围内。
+
+本项目与 Apple 无关，按现状提供，风险由使用者自行承担。
