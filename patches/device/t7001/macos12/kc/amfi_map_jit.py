@@ -18,7 +18,7 @@ class AmfiMapJit(Patch):
     id = "kc.amfi_map_jit"
     layer = "kc"
     feature = "macos"
-    requires = ("kc.j81_clean",)
+    requires = ("kc.macos_host_clean",)
     note = "MAP_JIT 不要求 dynamic-codesigning（macOS 程序的 JavaScriptCore 才有 JIT）"
 
     def apply(self, ctx, art):

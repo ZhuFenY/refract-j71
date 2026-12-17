@@ -21,7 +21,7 @@ class RootRw(Patch):
     id = "kc.root_rw"
     layer = "kc"
     feature = "macos"
-    requires = ("kc.j81_clean",)
+    requires = ("kc.macos_host_clean",)
     note = "允许根卷 update 成读写（KPF rootful 同款）"
 
     def apply(self, ctx, art):

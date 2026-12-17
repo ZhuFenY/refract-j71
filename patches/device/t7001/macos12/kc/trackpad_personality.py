@@ -32,7 +32,7 @@ class TrackpadPersonality(Patch):
     id = "kc.trackpad_personality"
     layer = "kc"
     feature = "macos"
-    requires = ("kc.j81_clean",)
+    requires = ("kc.macos_host_clean",)
     note = "妙控板 2（USB）personality 用 macOS 的 parser-type 与原生 MultitouchHID 插件（虚拟妙控板）"
 
     def apply(self, ctx, art):

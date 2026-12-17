@@ -51,7 +51,7 @@ class ApfsContainerScheme(Patch):
     id = "kc.apfs_container_scheme"
     layer = "kc"
     feature = "macos"
-    requires = ("kc.j81_clean",)
+    requires = ("kc.macos_host_clean",)
     note = "APFS 容器用 macOS 层级（Scheme 合成整盘，卷名 diskXsN），diskutil/磁盘工具按 macOS 认盘"
 
     def apply(self, ctx, art):

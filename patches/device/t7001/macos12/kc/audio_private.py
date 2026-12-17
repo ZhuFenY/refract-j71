@@ -17,7 +17,7 @@ class AudioPrivate(Patch):
     id = "kc.audio_private"
     layer = "kc"
     feature = "macos"
-    requires = ("kc.j81_clean",)
+    requires = ("kc.macos_host_clean",)
     note = "音频附属通路（Voice / Bluetooth Voice）在 macOS 设备列表里隐藏"
 
     def apply(self, ctx, art):

@@ -6,7 +6,7 @@ class AudioControls(Patch):
     id = "kc.audio_controls"
     layer = "kc"
     feature = "macos"
-    requires = ("kc.j81_clean",)
+    requires = ("kc.macos_host_clean",)
     note = "音频控件：喇叭硬件音量（功放增益）、耳机音量去 NaN/挪主元素"
 
     def apply(self, ctx, art):

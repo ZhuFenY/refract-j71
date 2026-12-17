@@ -6,7 +6,7 @@ class ApfsVolumeGroupData(Patch):
     id = "kc.apfs_volume_group_data"
     layer = "kc"
     feature = "macos"
-    requires = ("kc.j81_clean",)
+    requires = ("kc.macos_host_clean",)
     note = "APFS 识别根卷组的 Data（互联位、MNTK_SYSTEMDATA）与 VM 卷（swap）"
 
     def apply(self, ctx, art):

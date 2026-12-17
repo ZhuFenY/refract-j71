@@ -22,7 +22,7 @@ class WlanScan(Patch):
     id = "kc.wlan_scan"
     layer = "kc"
     feature = "macos"
-    requires = ("kc.j81_clean",)
+    requires = ("kc.macos_host_clean",)
     note = "Wi-Fi 扫描不因 AWDL 降级成只读缓存，结果取完返回 EIO（macOS airportd 的约定）"
 
     def apply(self, ctx, art):

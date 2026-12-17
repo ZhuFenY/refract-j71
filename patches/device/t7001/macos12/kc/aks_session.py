@@ -32,7 +32,7 @@ class AksSession(Patch):
     id = "kc.aks_session"
     layer = "kc"
     feature = "macos"
-    requires = ("kc.j81_clean",)
+    requires = ("kc.macos_host_clean",)
     note = "AppleSEPKeyStore 会话句柄 -3 按 auid 取登录用户的钥匙包，系统守护进程取设备包"
 
     def apply(self, ctx, art):

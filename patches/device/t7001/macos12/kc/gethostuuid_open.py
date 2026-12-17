@@ -19,7 +19,7 @@ class GethostuuidOpen(Patch):
     id = "kc.gethostuuid_open"
     layer = "kc"
     feature = "macos"
-    requires = ("kc.j81_clean",)
+    requires = ("kc.macos_host_clean",)
     note = "gethostuuid 不做沙盒 hw.uuid 检查（同 macOS），apsd 拿得到主机 UUID"
 
     def apply(self, ctx, art):

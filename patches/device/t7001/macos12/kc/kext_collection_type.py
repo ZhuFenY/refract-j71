@@ -21,7 +21,7 @@ class KextCollectionType(Patch):
     id = "kc.kext_collection_type"
     layer = "kc"
     feature = "macos"
-    requires = ("kc.j81_clean",)
+    requires = ("kc.macos_host_clean",)
     note = "已加载 kext 的集合种类报 Primary（kernelmanagerd 按 bundle id 查路径，磁盘图标要用）"
 
     def apply(self, ctx, art):

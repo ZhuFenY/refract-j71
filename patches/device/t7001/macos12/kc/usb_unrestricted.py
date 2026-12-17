@@ -17,7 +17,7 @@ class UsbUnrestricted(Patch):
     id = "kc.usb_unrestricted"
     layer = "kc"
     feature = "macos"
-    requires = ("kc.j81_clean",)
+    requires = ("kc.macos_host_clean",)
     note = "关 USB 限制模式（macOS 没有 ACM 来解除），主机经 usbmux 连得上"
 
     def apply(self, ctx, art):

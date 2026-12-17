@@ -13,7 +13,7 @@ class AgxCoreCount(Patch):
     id = "kc.agx_core_count"
     layer = "kc"
     feature = "macos"
-    requires = ("kc.j81_clean",)
+    requires = ("kc.macos_host_clean",)
     note = "AGX personality 补 gpu-core-count（系统信息显示 GPU 核数）"
 
     def apply(self, ctx, art):

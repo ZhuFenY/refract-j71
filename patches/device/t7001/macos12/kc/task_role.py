@@ -21,7 +21,7 @@ class TaskRole(Patch):
     id = "kc.task_role"
     layer = "kc"
     feature = "macos"
-    requires = ("kc.j81_clean",)
+    requires = ("kc.macos_host_clean",)
     note = "task_policy_set 的 TASK_CATEGORY_POLICY 允许自设 role、放行 GRAPHICS_SERVER（WindowServer 连接端口）"
 
     def apply(self, ctx, art):

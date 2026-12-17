@@ -42,7 +42,7 @@ class SandboxMacos(Patch):
     id = "kc.sandbox_macos"
     layer = "kc"
     feature = "macos"
-    requires = ("kc.j81_clean",)
+    requires = ("kc.macos_host_clean",)
     note = "沙盒按 macOS 分工：exec 不套 seatbelt-profiles；SET_PROFILE/按名字的配置接受不生效"
 
     def apply(self, ctx, art):

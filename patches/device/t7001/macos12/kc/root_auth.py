@@ -14,7 +14,7 @@ class RootAuth(Patch):
     id = "kc.root_auth"
     layer = "kc"
     feature = "macos"
-    requires = ("kc.j81_clean",)
+    requires = ("kc.macos_host_clean",)
     note = "跳过根卷认证（系统卷不封签）"
 
     def apply(self, ctx, art):

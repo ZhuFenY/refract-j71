@@ -6,7 +6,7 @@ class Firmlinks(Patch):
     id = "kc.firmlinks"
     layer = "kc"
     feature = "macos"
-    requires = ("kc.j81_clean",)
+    requires = ("kc.macos_host_clean",)
     after = ("kc.macos_xnu",)               # 旁路表与 xnu 补丁共用 __DATA 段尾，要知道它用到哪
     note = "firmlink：vnode_setasfirmlink/getfirmlink、名字缓存查找跟随、build_path 反查、回收清理"
 

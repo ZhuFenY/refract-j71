@@ -3,7 +3,7 @@ from core.patch import Patch
 
 
 class Clean(Patch):
-    id = "kc.j81_clean"
+    id = "kc.macos_host_clean"
     layer = "kc"
     role = "base"
     note = "原机 15.8.8 内核与 KPloosh 启动补丁"

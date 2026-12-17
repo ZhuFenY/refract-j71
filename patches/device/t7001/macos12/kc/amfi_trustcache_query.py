@@ -22,7 +22,7 @@ class AmfiTrustcacheQuery(Patch):
     id = "kc.amfi_trustcache_query"
     layer = "kc"
     feature = "macos"
-    requires = ("kc.j81_clean",)
+    requires = ("kc.macos_host_clean",)
     note = "放开 AMFI 信任缓存查询（anchor apple 求值要用），authd/系统偏好设置才认改写后的系统进程"
 
     def apply(self, ctx, art):

@@ -21,7 +21,7 @@ class HwModelIdentifier(Patch):
     id = "kc.hw_model_identifier"
     layer = "kc"
     feature = "macos"
-    requires = ("kc.j81_clean",)
+    requires = ("kc.macos_host_clean",)
     note = "hw.model 返回型号标识符 iPad5,3（Apple ID 设备列表按它显示机型）"
 
     def apply(self, ctx, art):

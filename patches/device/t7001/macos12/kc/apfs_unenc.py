@@ -17,7 +17,7 @@ class ApfsUnenc(Patch):
     id = "kc.apfs_unenc"
     layer = "kc"
     feature = "macos"
-    requires = ("kc.j81_clean",)
+    requires = ("kc.macos_host_clean",)
     note = "允许未加密 Data 卷"
 
     def apply(self, ctx, art):

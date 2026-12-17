@@ -19,7 +19,7 @@ class WlanIoctlOpen(Patch):
     id = "kc.wlan_ioctl_open"
     layer = "kc"
     feature = "macos"
-    requires = ("kc.j81_clean",)
+    requires = ("kc.macos_host_clean",)
     note = "apple80211 ioctl 不要求 wlan entitlement（macOS 应用直接调 CoreWLAN）"
 
     def apply(self, ctx, art):

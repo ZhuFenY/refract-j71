@@ -20,7 +20,7 @@ class MountPolicy(Patch):
     id = "kc.mount_policy"
     layer = "kc"
     feature = "macos"
-    requires = ("kc.j81_clean",)
+    requires = ("kc.macos_host_clean",)
     note = "放行 macOS 的 /System/Volumes 挂载（MAC 挂载检查返回 0）"
 
     def apply(self, ctx, art):

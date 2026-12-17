@@ -19,7 +19,7 @@ class NandInternalIcon(Patch):
     id = "kc.nand_internal_icon"
     layer = "kc"
     feature = "macos"
-    requires = ("kc.j81_clean",)
+    requires = ("kc.macos_host_clean",)
     note = "板载 NAND 的磁盘图标用内置盘（没有 Protocol Characteristics 时按 Internal）"
 
     def apply(self, ctx, art):

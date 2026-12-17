@@ -15,7 +15,7 @@ class IopolicyDarwinBg(Patch):
     id = "kc.iopolicy_darwin_bg"
     layer = "kc"
     feature = "macos"
-    requires = ("kc.j81_clean",)
+    requires = ("kc.macos_host_clean",)
     note = "setiopolicy_np 的 DARWIN_BG scope 返回成功（xpcproxy 设置失败会断言）"
 
     def apply(self, ctx, art):

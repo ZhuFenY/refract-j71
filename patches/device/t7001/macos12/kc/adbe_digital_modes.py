@@ -51,7 +51,7 @@ class AdbeDigitalModes(Patch):
     id = "kc.adbe_digital_modes"
     layer = "kc"
     feature = "macos"
-    requires = ("kc.j81_clean",)
+    requires = ("kc.macos_host_clean",)
     note = "AppleH7GADBE0 personality 加 TimingElements/ColorElements（CA 当前显示模式）"
 
     def apply(self, ctx, art):
