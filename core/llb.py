@@ -21,6 +21,16 @@ TOOL_MOUNT = "/mnt4"          # ramdisk 根只读；/mnt1、/mnt5–7 由安装�
 TOOL = f"{TOOL_MOUNT}/refract-llb"
 
 
+def _is_arm64_macho(path):
+    """薄 arm64 Mach-O（MH_MAGIC_64 + CPU_TYPE_ARM64），识别仓库内预编译的助手。"""
+    try:
+        with open(path, "rb") as f:
+            header = f.read(8)
+    except OSError:
+        return False
+    return header[:4] == b"\xcf\xfa\xed\xfe" and header[4:8] == (0x0100000C).to_bytes(4, "little")
+
+
 def img4_items(data):
     """依次排列的 img4（DER SEQUENCE），返回 [(类型, 字节)]，遇到非 SEQUENCE（结束标记）停。"""
     items, off = [], 0
@@ -48,6 +58,14 @@ class Llb:
     def _helper(self):
         output = self.ctx.wk("refract-llb")
         os.makedirs(os.path.dirname(output), exist_ok=True)
+        prebuilt = os.path.join(REPO, "tools", "refract-llb")
+        if _is_arm64_macho(prebuilt):
+            # 预编译好的 arm64 助手（已 ad-hoc 签名）：无需 iPhoneOS SDK / Xcode。
+            log.log("使用预编译 tools/refract-llb（无需 iPhoneOS SDK / Xcode）")
+            with open(prebuilt, "rb") as src, open(output, "wb") as dst:
+                dst.write(src.read())
+            os.chmod(output, 0o755)
+            return output
         sdk = subprocess.check_output(["xcrun", "--sdk", "iphoneos", "--show-sdk-path"], text=True).strip()
         subprocess.run(["xcrun", "--sdk", "iphoneos", "clang", "-arch", "arm64", "-isysroot", sdk,
                         "-miphoneos-version-min=12.0", "-Os", "-Wall", "-Werror",

@@ -12,6 +12,7 @@ ECID 只能区分两台设备，区分不了同一台刷过机。刷机会清掉
 这台 ECID 以前的代、以及它们工作目录里的断点（.checkpoints、boot.json）挪进 state/<设备>/stale/，
 不删，误判时能找回。iBSS/iBEC 不需要本机 ticket（gaster pwn 后不验签），所以刷机后第一次也能走到这里。\n读写用 tools/ 自带的 irecovery（见 _Client），不依赖系统库。
 """
+import hashlib
 import json
 import os
 import re
@@ -30,6 +31,13 @@ TOKEN = re.compile(r"^[0-9a-f]{16}$")
 
 class IBootLost(Exception):
     """iBEC 不应答，多半是 iBoot panic（设备会自己回 DFU）：发启动链的一方从头重发。"""
+
+
+def _fallback_token(ecid):
+    """iBEC 写不进 NVRAM 标记时的稳定代次：由 ECID 派生，同一台机器每次算出来一样。
+
+    代价是这类设备无法靠 NVRAM 判断刷机（写不进去也就读不出“换了”），只能人工清 state。"""
+    return hashlib.sha256(f"refract-id:{ecid}".encode()).hexdigest()[:16]
 
 
 class _Client:
@@ -141,8 +149,21 @@ def ensure(ctx, irecovery):
             token = secrets.token_hex(8)
             client.command(f"setenv {VAR} {token}")
             client.command("saveenv")
-            if client.getenv(VAR) != token:
-                log.die("iBEC 里写入设备标记失败")
+            readback = client.getenv(VAR)
+            if readback != token:
+                # iPadOS 17.7.11 (iBoot-10151.140.19) 的 iBEC 实测 setenv/saveenv 写不进去：
+                # refract-id 永远读不回来。继续每次随机 token 只会永远停在这里，
+                # 退回 ECID 派生的固定标记，保证同一台机器的记录仍是同一代。
+                token = _fallback_token(ecid)
+                log.warn(f"iBEC 写不进 NVRAM 标记 {VAR}（写后读回 {readback!r}）；改用 ECID 派生的代次标记 "
+                         f"{token}，这台设备无法用 NVRAM 判断是否刷过机")
+                if record.get("current") == [ecid, token]:
+                    return False
+                if os.path.isdir(os.path.join(base, ecid, token)):
+                    log.log(f"设备 {ecid} 代次 {token}：切换到它的记录")
+                    record["current"] = [ecid, token]
+                    _save_record(base, record)
+                    return False
     finally:
         client.close()
 

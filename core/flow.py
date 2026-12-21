@@ -95,10 +95,10 @@ class Flow:
         log.log(f"进入 iOS {self.ctx.t['ramdisk_version']} SSH ramdisk…")
         self.rd.boot()
 
-    def _need_ramdisk(self):
+    def _need_ramdisk(self, kernel_patch=True):
         if self.ctx.dry_run:
             return
-        self.rd.ensure()
+        self.rd.ensure(kernel_patch=kernel_patch)
         if self.ctx.slot:
             # 安装会清空分区：先确认连接的设备就是记录里的那台。
             from .slots_cli import bind_identity
@@ -208,7 +208,8 @@ class Flow:
         if self.ctx.dry_run:
             log.log("dry-run：跳过重提 IM4M。")
             return None
-        self._need_ramdisk()
+        # 只读 LLB 只需 SSH，不依赖尚未完成的 T8010 ramdisk 内核补丁
+        self._need_ramdisk(kernel_patch=False)
         from .llb import Llb
         return Llb(self.ctx, self.rd).extract_im4m()
 

@@ -61,6 +61,12 @@ def build(input_path, output_dir, sites):
     kernel = Kernel(input_path)
     if sites.KERNEL_VERSION not in kernel.data:
         raise ValueError("宿主内核版本与挂钩点表不符")
+    if getattr(sites, "PENDING", None):
+        raise ValueError(f"xnu 挂钩表仍有 {len(sites.PENDING)} 项待验证（{', '.join(sorted(sites.PENDING))}），拒绝构建")
+    if hasattr(sites, "verify"):
+        sites.verify(kernel.data, lambda va: _word(kernel, va))      # 设备层 FINGERPRINTS 逐字核对，不符 raise ValueError
+    if not (sites.SITES and sites.WORDS and sites.SPAWN and sites.SYMBOLS):
+        raise ValueError("xnu 挂钩表未完成：设备层 xnu_sites 的 SITES/WORDS/SPAWN/SYMBOLS 必须全部填写，拒绝复用其他设备的地址")
     for name, s in sites.SITES.items():
         got = tuple(_word(kernel, s["site"] + 4 * i) for i in range(len(s["words"])))
         if got != s["words"]:
@@ -116,12 +122,23 @@ def build(input_path, output_dir, sites):
     table, call = sysent(kernel)
     switch = spawn_port_actions(kernel, call)
     if _word(kernel, sp["restore"]) != sp["restore_word"]:
-        raise ValueError("posix_spawn 出错路径的 x24 恢复指令不符")
+        raise ValueError("posix_spawn 出错路径的恢复指令不符")
+    for extra in ("restore2", "restore3"):
+        if extra in sp and _word(kernel, sp[extra]) != sp[f"{extra}_word"]:
+            raise ValueError(f"posix_spawn 出错路径的恢复指令 {extra} 不符")
     rel = labels["hk_spawn"] - switch["base"]
     struct.pack_into("<i", data, kernel.offset(switch["table"] + 4 * PSPA_AU_SESSION, 4), rel)
     # 第一遍预校验表：type 2 原本落进 default（EINVAL），先于上面的分发表，不改的话 hk_spawn 根本走不到
     pre = lambda i: struct.unpack_from("<i", kernel.data, kernel.offset(sp["precheck_table"] + 4 * i, 4))[0]
-    if pre(0) != pre(1) or sp["precheck_base"] + pre(PSPA_AU_SESSION) != sp["done"]:
+    if "precheck_default" in sp:
+        # T8010：type 0/1 不共用表项（0 是继续、1 是异常端口计数），改为核对 type 2 落 default 且继续项明确
+        ok = sp["precheck_base"] + pre(PSPA_AU_SESSION) == sp["precheck_default"]
+        ok = ok and pre(PSPA_AU_SESSION) != pre(0)
+        if "precheck_continue" in sp:
+            ok = ok and sp["precheck_base"] + pre(0) == sp["precheck_continue"]
+    else:
+        ok = pre(0) == pre(1) and sp["precheck_base"] + pre(PSPA_AU_SESSION) == sp["done"]
+    if not ok:
         raise ValueError("posix_spawn 端口动作预校验表与预期不符")
     struct.pack_into("<i", data, kernel.offset(sp["precheck_table"] + 4 * PSPA_AU_SESSION, 4), pre(0))
     report["spawn"] = dict(table=hex(switch["table"]), stub=hex(labels["hk_spawn"]), precheck=hex(sp["precheck_table"]))

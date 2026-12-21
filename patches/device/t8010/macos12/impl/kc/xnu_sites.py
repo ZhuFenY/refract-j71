@@ -1,12 +1,530 @@
-"""T8010/J71 macOS xnu 挂钩表占位。
+"""J71（iPad 6 Wi-Fi，iPad7,5 / J71bAP / T8010）iPadOS 17.7.11 21H461 内核上 xnu 移植的挂钩点与内部函数。
 
-所有地址必须从 J71 原生宿主 kernelcache 重新分析后填写。构建入口会
-先检查 KERNEL_VERSION，防止将 J81/T7001 的地址写入 T8010 内核。
+内核：KernelCache（IM4P -> LZFSE -> FAT -> thin MH_EXECUTE，含 __PRELINK_INFO），
+xnu-10063.142.1.703.8~1/RELEASE_ARM64_T8010。地址都是未滑动 VA，全部从 J71 内核重新分析得到，
+不沿用 T7001/15.8.8 的地址。分析过程与证据见 work/j71-xnu-progress.md。
+
+FINGERPRINTS：每个已填地址的原指令（及用于确认语义的邻近指令），verify() 逐字核对，不符 raise ValueError。
+PENDING：尚未在 J71 内核里确认的项及缺少的证据；非空时 xnu/build.py 拒绝构建。
+注意：分析基于未打补丁的原生内核；构建时输入是 kc.macos_host_clean（KPlooshFinder 之后）及前序补丁的输出，
+若这些补丁改到了下列地址，verify() 会报错而不是静默打错。
 """
 
 KERNEL_VERSION = b"root:xnu-10063.142.1.703.8~1/RELEASE_ARM64_T8010"
-SITES = {}
-WORDS = {}
-SPAWN = {}
-SYMBOLS = {}
-DEFINES = {}
+
+# 挂钩点：site 起始地址、原指令、被替换条数（mid 点不重放；entry/replay 点在跳板里重放第一条）
+SITES = {
+    # ipc_kobject_register_startup 入口：sub sp, sp, #0x30。唯一引用 "trying to register kobject(%d) twice"
+    # （文件串 ipc_kobject.c）的函数；体内 ipc_kobject_ops_array[type]（0xfffffff007104308，每项 0x20）非零即 panic，否则 32 字节拷入
+    "kobj": dict(site=0xfffffff0078a8a84, words=(0xd100c3ff,), replay=True),
+    # proc_exit（0xfffffff0076222a8，kern_exit.c，含 "parent child linkage broken"）：
+    # 入口 mov x20, x0（p）；add x24, x0, #0x458；x20 在体内从未被重写（callee-saved 跨 bl 保持）。
+    # 0xfffffff007622620 是 bl throttle_lowpri_io（uu_lowpri_window 之后）；挂钩点在其后：
+    # ldr w8, [x24]（p->p_flag），后接 tbz w8, #31 -> mov x0, x20; bl ...（pthread 回调）。
+    # 与 T7001 的原指令相同但进程寄存器不同：T8010 是 x20（T7001 是 x19），由 DEFINES 的 SEMEXIT_PROC 参数化。
+    "semexit": dict(site=0xfffffff007622624, words=(0xb9400308,), replay=True),
+    # exec_mach_imgact（0xfffffff007615b28，调用者 0xfffffff00761c578）：aio_exit/aio_exec 调用之后，
+    # ldrh w8, [x20, #0x614]（p_acflag），后接 and #0xfffe; strh（&= ~AFORK）。
+    # CFG 可达性（0x615b28 -> 0x6164f4，441 条指令）上 x20 的定义只有三处、全部得到 proc：
+    #   0x615b7c mov x20, x0（bl 0x727ac18 returns task->bsd_info; arg from thread ptr at imgp+0x2a8）、
+    #   0x615b88 ldr x20, [x0, #0x18]（bl 0x727ad30 = current_task，同 _current_proc 0xfffffff00774a148）、
+    #   0x615f80 ldr x20, [x8, #0xbe8]（kernproc fallback，与 _current_proc 同一全局）。
+    # 0x6161a0 的 mov x20, x0（x20=task）不在到 0x6164f4 的可达子图里。
+    "shmexec": dict(site=0xfffffff0076164f4, words=(0x794c2a88,), replay=True),
+    # reap_child_locked（0xfffffff0076236fc，kern_exit.c，含 "Bad link elm" @line 2809/2811）：
+    # 入口 mov x19, x2（flags）、mov x20, x1（child）、mov x22, x0（parent）。
+    # 与源码顺序一致：bl 0xfffffff007635d0c（proc_knote_drain 候选，遍历 child 0x5f0 的 knote 链）
+    # → str wzr, [x20, #0x478]（child 字段清零）→ mov x0, x20（persona_proc_drop 参数，挂钩点）
+    # → bl 0xfffffff00762c660（persona_proc_drop：proc_lock / p->p_persona[0xa8] 原子锁 /
+    # LIST_REMOVE panic 于 kern_persona.c 0x252、0x257）→ chgproccnt → os_reason_free。
+    # 4 个调用者与源码吻合：proc_exit×2、wait4_nocancel、waitid_nocancel。T7001 是 x19，T8010 是 x20。
+    "reap": dict(site=0xfffffff007623c70, words=(0xaa1403e0,), replay=True),
+    # forkproc（0xfffffff007627c0c，fork1 0xfffffff007627a00 唯一调用）：入口 mov x19, x0（0x7627c30，父进程）、
+    # 分配后 mov x20, x0（0x7627c68，子进程）；0x7627c0c..0x7628290 扫描到写 x19/x20 仅这两处。
+    # 挂钩点指令 add x0, x20, #0xd0（0x91034280，fdt_fork 参数 &child->p_fd；0x76282a0 bl 0xfffffff0075fcaf0）。
+    # 与 T7001 契约一致（T7001 site 0xfffffff00757d188：add x0, x20, #0xd8、replay=True；
+    # FORK_CHILD=x20、FORK_PARENT=x19），仅字段偏移不同（0xd8→0xd0）。
+    "procnew": dict(site=0xfffffff007628290, words=(0x91034280,), replay=True),
+    # forkproc_free（与 T7001 同契约：函数入口 stp x24, x23, [sp, #-0x40]!、replay=True）。
+    # J71 0xfffffff007628740 紧跟 0x76286e0 起的 panic 块；入口 mov x19, x0（0x7628754）即 p，
+    # 随后 bl persona_proc_drop（0x7628758）。两个调用者都是失败路径传子进程：
+    # fork1 0x7627b4c mov x0, x19 → 0x7627b50 bl；forkproc 0x76282a8 mov x0, x20 → 0x76282ac bl
+    # （0x76282a4 cbz w0 成功跳过、失败进入）。与 kern_fork.c forkproc_free 的失败清理语义吻合。
+    "forkfree": dict(site=0xfffffff007628740, words=(0xa9bc5ff8,), replay=True),
+    # J71 kauth cred free：引用计数归零后调度 SMR 删除，x0=cred，入口首条 replay=True
+    "cred_free": dict(site=0xfffffff0075f8d30, words=(0xa9bc5ff8,), replay=True),
+    # AppleMobileDispH9P / AppleMobileADBE0 getBlock：x0=self，x1=BlockType；入口 mov x8,x0（replay=True）
+    # 0x3f 在块分发表（0xfffffff005456cc7）对应 byte 0x27，跳到 0xfffffff005cf4dc0 的专用路径。
+    "adbe_getblock": dict(site=0xfffffff005cf4d00, words=(0xaa0003e8,), replay=True),
+    # AppleMobileDispH9P / AppleMobileADBE0 set_digital_out_mode_gated(uint32_t,uint32_t)：x0=self，x1/x2=两项模式 ID
+    # 入口 stp x22, x21, [sp, #-0x30]!；下一函数 0xfffffff005d0deb0 为 set_displayport_mode_gated（指针参数）。
+    "adbe_setmode": dict(site=0xfffffff005d0de18, words=(0xa9bd57f6,), replay=True),
+}
+
+# 按字改：(地址, 原指令, 新指令)
+WORDS = {
+    # mount_common（唯一含 mov w9,#0x8; movk w9,#0x400,lsl#16 = MNT_NOSUID|MNT_MULTILABEL 的函数，入口 0xfffffff007380314）：
+    # SECURE_KERNEL 强制 mnt_flag |= MNT_NOSUID（orr w9, w8, #0x8 -> mov w9, w8），随后 str w9, [x19, #0x70]
+    "mount_nosuid": (0xfffffff0073808b8, 0x321d0109, 0x2a0803e9),
+    # 同处 tbz w25, #26（MNT_MULTILABEL）分支里合并进来的 NOSUID（mov w9, #0x8 -> #0，后接 movk #0x400 lsl 16）
+    "mount_nosuid_ml": (0xfffffff0073808cc, 0x52800109, 0x52800009),
+}
+
+# posix_spawn 端口动作循环（exec_handle_port_actions 内联在 posix_spawn 0xfffffff0076197c0 中）。
+# 第一遍预校验表 0xfffffff00761ba80（基址 = 0xfffffff00761b22c 的 adr x15）：type 2（AU_SESSION）原落
+# default 0xfffffff00761b26c（mov w19,#0x16 EINVAL；构建时改成 type 0 SPECIAL 的项 = 继续下一项）。
+# 第二遍分发表 0xfffffff00761ba98（基址 0xfffffff00761b3c4）：type 2 原落 default 0xfffffff00761b61c
+# （release port + EINVAL），构建时改成 hk_spawn。
+# 成功回循环继续 0xfffffff00761b358；失败按 default 错误路径恢复 w27/x28/x23，错误码放 w19（不是 T7001 的 w26），
+# 再回 0xfffffff007619d68（0xfffffff007619d8c cbz w19 判定）。SPAWN_RESTORE 的三条即 0xfffffff00761b628 起原指令。
+SPAWN = dict(next=0xfffffff00761b358, next_word=0x910006d6,
+             done=0xfffffff007619d68, done_word=0xaa1a03e0,
+             restore=0xfffffff00761b628, restore_word=0xb94077fb,   # ldr w27, [sp, #0x74]
+             restore2=0xfffffff00761b62c, restore2_word=0xaa1803fc,  # mov x28, x24
+             restore3=0xfffffff00761b630, restore3_word=0xf94033f7,  # ldr x23, [sp, #0x60]
+             precheck_table=0xfffffff00761ba80, precheck_base=0xfffffff00761b22c,
+             precheck_default=0xfffffff00761b26c,
+             precheck_continue=0xfffffff00761b214)
+
+DEFINES = {
+    "SEMEXIT_PROC": "x20",         # proc_exit 入口 mov x20, x0；到 0xfffffff007622624 前未重写
+    "EXEC_PROC": "x20",            # exec_mach_imgact：到 0xfffffff0076164f4 前 x20 = proc（CFG 核对）
+    "REAP_CHILD": "x20",           # reap_child_locked 入口 mov x20, x1（child）；到 0xfffffff007623c70 前未重写
+    "FORK_CHILD": "x20",           # forkproc：mov x20, x0（0x7627c68）；到 0x7628290 前未重写
+    "FORK_PARENT": "x19",          # forkproc：入口 mov x19, x0（0x7627c30）；到 0x7628290 前未重写
+    "SPAWN_TASK": "0x90",          # 0xfffffff00761b3dc ldr x0, [sp, #0x90] 传给 task_set_special_port（= task）
+    "SPAWN_PORT": "-0xd0",         # 0xfffffff00761b3d8 ldur x2, [x29, #-0xd0]（已 copyin 的端口）
+    "SPAWN_RESTORE": "ldr w27, [sp, #0x74]; mov x28, x24; ldr x23, [sp, #0x60]",   # 同 default 0xfffffff00761b628 起
+    "SPAWN_RET": "w19",            # 0xfffffff007619d8c cbz w19 判错；J71 是 w19（T7001 是 w26）
+}
+
+# 宿主内部函数/数据。导出的也列在这里以便 FINGERPRINTS 核对。
+SYMBOLS = {
+    "enodev": 0xfffffff00766976c,          # 导出符号 _enodev：mov w0, #ENODEV(19); ret
+    "enodev_strat": 0xfffffff007669774,    # 导出符号 _enodev_strat：ret
+    "ipc_kobject_register_startup": 0xfffffff0078a8a84,   # 同 SITES kobj
+    # IONVRAM gVariablePermissions：每项 0x18 字节 {name, perm(+8), 0}，表头 0xfffffff00716e7d0（"aapl,pci"）
+    "nvram_perm_kernel_only": 0xfffffff00716e998,   # {"com.apple.System.sep.art", KernelOnly=0x4}
+    "nvram_perm_default": 0xfffffff00716ea88,       # 表尾 {NULL, FullAccess=0x40}
+    # sysent[412].sy_call：取 fd/iovp/iovcnt 后直接 b 共享 writev 实现（sysent[121] writev 先做取消点检查再进同一实现）
+    "writev_nocancel": 0xfffffff00766af30,
+    # ipc_object_copyin：posix_spawn AU_SESSION 路径调用，入口/参数表/返回语义见 FINGERPRINTS
+    "ipc_object_copyin": 0xfffffff0071ea194,
+    # ipc_object_copyout：紧邻 copyin 的 J71 xnu-10063 实现，参数/输出槽/返回见 FINGERPRINTS
+    "ipc_object_copyout": 0xfffffff0071eb140,
+    # kauth_cred_update（J71 xnu-10063 中对应 kauth_cred_derive）：x0=parent cred，x1=derive block，返回新/原 cred
+    "kauth_cred_update": 0xfffffff0075f93c8,
+    # kauth_cred_proc_update：x0=proc，w1=proc_settoken action，x2=derive block，返回 bool changed
+    "kauth_cred_proc_update": 0xfffffff0075f9510,
+    # set_security_token：x0=proc，x1=cred，构造并写入安全 token，返回 int/bool 状态
+    "set_security_token": 0xfffffff007638900,
+    # kauth_cred_setresgid（J71 xnu-10063 中对应 model_setresgid）：x0=cred，w1/w2/w3=rgid/egid/svgid，返回 bool changed
+    "kauth_cred_setresgid": 0xfffffff0075f9c3c,
+}
+
+FINGERPRINTS = {
+    # mount_common
+    0xfffffff0073808b4: 0x2a090108,        # orr w8, w8, w9
+    0xfffffff0073808b8: 0x321d0109,        # orr w9, w8, #0x8                （WORDS mount_nosuid）
+    0xfffffff0073808bc: 0xb9007269,        # str w9, [x19, #0x70]            mnt_flag
+    0xfffffff0073808c0: 0x36d000f9,        # tbz w25, #26, ...               MNT_MULTILABEL
+    0xfffffff0073808cc: 0x52800109,        # mov w9, #0x8                    （WORDS mount_nosuid_ml）
+    0xfffffff0073808d0: 0x72a08009,        # movk w9, #0x400, lsl #16
+    0xfffffff0073808d4: 0x2a090108,        # orr w8, w8, w9
+    0xfffffff0073808d8: 0xb9007268,        # str w8, [x19, #0x70]
+    # ipc_kobject_register_startup
+    0xfffffff0078a8a84: 0xd100c3ff,        # sub sp, sp, #0x30                （SITES kobj）
+    0xfffffff0078a8a94: 0x90ffc2e9,        # adrp x9, ipc_kobject_ops_array@PAGE
+    0xfffffff0078a8a98: 0x910c2129,        # add x9, x9, #0x308
+    0xfffffff0078a8a9c: 0x8b081528,        # add x8, x9, x8, lsl #5           每项 0x20（struct ikops 大小）
+    0xfffffff0078a8aa4: 0x350000c9,        # cbnz w9, panic
+    0xfffffff0078a8ad4: 0x90ffbcc0,        # adrp x0, "trying to register kobject(%d) twice"
+    0xfffffff0078a8ad8: 0x910e5000,        # add x0, x0, #0x394
+    # NVRAM 权限表（数据字）
+    0xfffffff00716e998: 0x07097bad,        # name 低 32 位 -> "com.apple.System.sep.art"
+    0xfffffff00716e99c: 0xfffffff0,
+    0xfffffff00716e9a0: 0x00000004,        # KernelOnly
+    0xfffffff00716ea88: 0x00000000,        # name = NULL（默认项）
+    0xfffffff00716ea8c: 0x00000000,
+    0xfffffff00716ea90: 0x00000040,        # FullAccess
+    # 查表循环（verifyPermission，函数 0xfffffff007815f34）：用于确认表头与步长
+    0xfffffff007816028: 0x90ffcad4,        # adrp x20, gVariablePermissions@PAGE
+    0xfffffff00781602c: 0x911f4294,        # add x20, x20, #0x7d0
+    0xfffffff007816044: 0xf8418e80,        # ldr x0, [x20, #24]!
+    0xfffffff007816048: 0xb5ffff80,        # cbnz x0, 循环
+    0xfffffff00781604c: 0xf9400699,        # ldr x25, [x20, #8]               perm
+    # writev_nocancel（sysent[412]）
+    0xfffffff00766af30: 0xaa0203e7,        # mov x7, x2
+    0xfffffff00766af34: 0xb9400028,        # ldr w8, [x1]                     fd
+    0xfffffff00766af38: 0xf9400422,        # ldr x2, [x1, #8]                 iovp
+    0xfffffff00766af3c: 0xb9401023,        # ldr w3, [x1, #16]                iovcnt
+    0xfffffff00766af50: 0x17ffff9d,        # b 共享 writev 实现
+    # enodev / enodev_strat
+    0xfffffff00766976c: 0x52800260,        # mov w0, #0x13
+    0xfffffff007669770: 0xd65f03c0,        # ret
+    0xfffffff007669774: 0xd65f03c0,        # ret
+    # proc_exit（semexit 挂钩点 0xfffffff007622624，原指令 ldr w8, [x24]）
+    0xfffffff0076222a8: 0xd10443ff,        # sub sp, sp, #0x110               proc_exit 入口
+    0xfffffff0076222c8: 0xaa0003f4,        # mov x20, x0                      p
+    0xfffffff0076222d8: 0x91116018,        # add x24, x0, #0x458              p->p_flag
+    0xfffffff007622614: 0x39590668,        # ldrb w8, [x19, #0x641]           uu_lowpri_window
+    0xfffffff007622618: 0x34000068,        # cbz w8, 0xfffffff007622624
+    0xfffffff007622620: 0x97f633b2,        # bl throttle_lowpri_io
+    0xfffffff007622624: 0xb9400308,        # ldr w8, [x24]                    （SITES semexit）
+    0xfffffff007622628: 0x36f80068,        # tbz w8, #31, ...
+    0xfffffff00762262c: 0xaa1403e0,        # mov x0, x20
+    # exec_mach_imgact（shmexec 挂钩点 0xfffffff0076164f4，原指令 ldrh w8, [x20, #0x614]）
+    0xfffffff007615b28: 0xd10683ff,        # sub sp, sp, #0x1a0             入口
+    0xfffffff007615b48: 0xaa0003f3,        # mov x19, x0                    imgp
+    0xfffffff007615b7c: 0xaa0003f4,        # mov x20, x0                    线程路径 -> proc
+    0xfffffff007615b88: 0xf9400c14,        # ldr x20, [x0, #0x18]           current task -> bsd_info
+    0xfffffff007615f80: 0xf945f514,        # ldr x20, [x8, #0xbe8]          kernproc 回退
+    0xfffffff0076164e0: 0xaa1403e0,        # mov x0, x20
+    0xfffffff0076164ec: 0xaa1403e0,        # mov x0, x20
+    0xfffffff0076164f0: 0x97ff797f,        # bl aio_exit/aio_exec
+    0xfffffff0076164f4: 0x794c2a88,        # ldrh w8, [x20, #0x614]         （SITES shmexec）
+    0xfffffff0076164f8: 0x121f3908,        # and w8, w8, #0xfffe
+    0xfffffff0076164fc: 0x790c2a88,        # strh w8, [x20, #0x614]
+    # reap_child_locked（reap 挂钩点 0xfffffff007623c70，原指令 mov x0, x20）
+    0xfffffff0076236fc: 0xd10203ff,        # sub sp, sp, #0x80              函数入口
+    0xfffffff00762371c: 0xaa0203f3,        # mov x19, x2                    flags
+    0xfffffff007623720: 0xaa0103f4,        # mov x20, x1                    child
+    0xfffffff007623724: 0xaa0003f6,        # mov x22, x0                    parent
+    0xfffffff007623c64: 0xaa1403e0,        # mov x0, x20
+    0xfffffff007623c68: 0x94004829,        # bl 0xfffffff007635d0c（proc_knote_drain 候选）
+    0xfffffff007623c6c: 0xb9047a9f,        # str wzr, [x20, #0x478]         child 字段清零
+    0xfffffff007623c70: 0xaa1403e0,        # mov x0, x20                    （SITES reap）
+    0xfffffff007623c74: 0x9400227b,        # bl 0xfffffff00762c660（persona_proc_drop）
+    0xfffffff007623c78: 0xaa1403e0,        # mov x0, x20
+    0xfffffff007623c7c: 0x940030a2,        # bl 0xfffffff00762ff04（proc_ucred_unsafe）
+    0xfffffff007623c8c: 0xf9439a80,        # ldr x0, [x20, #0x730]          p_exit_reason
+    0xfffffff007623c90: 0x94027bc0,        # bl 0xfffffff0076c2b90（os_reason_free）
+    # posix_spawn 端口动作：第一遍预校验（表 0xfffffff00761ba80，基址 0xfffffff00761b22c）+ 第二遍分发表
+    0xfffffff00761b1f8: 0x1000444d,        # adr x13, #0xfffffff00761ba80   （预校验表）
+    0xfffffff00761b210: 0x540002e8,        # b.hi 0xfffffff00761b26c
+    0xfffffff00761b214: 0x9100616b,        # add x11, x11, #0x18            （预校验继续）
+    0xfffffff00761b21c: 0x54000320,        # b.eq 0xfffffff00761b280
+    0xfffffff00761b224: 0x710015df,        # cmp w14, #5
+    0xfffffff00761b228: 0x54000228,        # b.hi 0xfffffff00761b26c        （预校验 default）
+    0xfffffff00761b22c: 0x1000000f,        # adr x15, #0xfffffff00761b22c   （precheck_base）
+    0xfffffff00761b230: 0xb8ae79b0,        # ldrsw x16, [x13, x14, lsl #2]
+    0xfffffff00761b234: 0x8b1001ef,        # add x15, x15, x16
+    0xfffffff00761b238: 0xd61f01e0,        # br x15
+    0xfffffff00761b26c: 0x2914a7f6,        # stp w22, w9, [sp, #0xa4]        （预校验 default：EINVAL 收口）
+    0xfffffff00761b270: 0x528002d3,        # mov w19, #0x16
+    0xfffffff00761b3b4: 0x7100151f,        # cmp w8, #5
+    0xfffffff00761b3bc: 0x100036eb,        # adr x11, #0xfffffff00761ba98   （第二遍分发表）
+    0xfffffff00761b3c4: 0x10000009,        # adr x9, #0xfffffff00761b3c4    （switch base）
+    0xfffffff00761b3c8: 0xb8a8796a,        # ldrsw x10, [x11, x8, lsl #2]
+    0xfffffff00761b3cc: 0x8b0a0129,        # add x9, x9, x10
+    0xfffffff00761b3d0: 0xd61f0120,        # br x9
+    0xfffffff00761b3dc: 0xf9404be0,        # ldr x0, [sp, #0x90]            （SPAWN_TASK：task）
+    0xfffffff00761b3e0: 0x97efda39,        # bl 0xfffffff007211cc4（task_set_special_port）
+    0xfffffff00761b3e4: 0x34fffba0,        # cbz w0, 0xfffffff00761b358
+    0xfffffff00761b358: 0x910006d6,        # add x22, x22, #1               （SPAWN next）
+    0xfffffff00761b35c: 0xb98006a8,        # ldrsw x8, [x21, #4]
+    0xfffffff00761b360: 0x910062f7,        # add x23, x23, #0x18
+    0xfffffff00761b368: 0x540005ea,        # b.ge 0xfffffff00761b424
+    0xfffffff00761b61c: 0xf85303a0,        # ldur x0, [x29, #-0xd0]         （default：release port）
+    0xfffffff00761b624: 0x528002d3,        # mov w19, #0x16
+    0xfffffff00761b628: 0xb94077fb,        # ldr w27, [sp, #0x74]           （SPAWN restore）
+    0xfffffff00761b62c: 0xaa1803fc,        # mov x28, x24                   （restore2）
+    0xfffffff00761b630: 0xf94033f7,        # ldr x23, [sp, #0x60]           （restore3）
+    0xfffffff00761b634: 0x17fff9cd,        # b 0xfffffff007619d68           （done）
+    0xfffffff007619d68: 0xaa1a03e0,        # mov x0, x26                    （SPAWN done）
+    0xfffffff007619d8c: 0x340002d3,        # cbz w19, 0xfffffff007619de4    （w19 是错误码）
+    # forkproc / procnew（挂钩点 0xfffffff007628290，原指令 add x0, x20, #0xd0）
+    0xfffffff007627a70: 0x94000067,        # bl forkproc（fork1 唯一调用）
+    0xfffffff007627c0c: 0xd10503ff,        # sub sp, sp, #0x140             forkproc 入口
+    0xfffffff007627c2c: 0xaa0103f5,        # mov x21, x1
+    0xfffffff007627c30: 0xaa0003f3,        # mov x19, x0                    parent
+    0xfffffff007627c68: 0xaa0003f4,        # mov x20, x0                    child
+    0xfffffff007628280: 0xb9402008,        # ldr w8, [x0, #0x20]
+    0xfffffff007628284: 0xb9003e88,        # str w8, [x20, #0x3c]
+    0xfffffff007628288: 0xb9406c08,        # ldr w8, [x0, #0x6c]
+    0xfffffff00762828c: 0xb9004288,        # str w8, [x20, #0x40]
+    0xfffffff007628290: 0x91034280,        # add x0, x20, #0xd0             （SITES procnew）
+    0xfffffff007628294: 0xf94342c2,        # ldr x2, [x22, #0x680]
+    0xfffffff007628298: 0xaa1303e1,        # mov x1, x19                    parent
+    0xfffffff00762829c: 0xaa1903e3,        # mov x3, x25
+    0xfffffff0076282a0: 0x97ff5214,        # bl 0xfffffff0075fcaf0（fdt_fork）
+    # forkproc_free（挂钩点 0xfffffff007628740，原指令 stp x24, x23, [sp, #-0x40]!）
+    0xfffffff007627b4c: 0xaa1303e0,        # mov x0, x19（fork1 失败路径）
+    0xfffffff007627b50: 0x940002fc,        # bl 0xfffffff007628740（forkproc_free）
+    0xfffffff0076282a8: 0xaa1403e0,        # mov x0, x20（forkproc 失败路径，子进程）
+    0xfffffff0076282ac: 0x94000125,        # bl 0xfffffff007628740（forkproc_free）
+    0xfffffff007628754: 0xaa0003f3,        # mov x19, x0                    p
+    0xfffffff007628758: 0x94000fc2,        # bl 0xfffffff00762c660（persona_proc_drop）
+    # AppleMobileDispH9P / AppleMobileADBE0 getBlock（x0=self，x1=BlockType）
+    0xfffffff005cf4d00: 0xaa0003e8,        # mov x8, x0
+    0xfffffff005cf4d04: 0x52800020,        # mov w0, #1
+    0xfffffff005cf4d08: 0x2a0103e9,        # mov w9, w1
+    0xfffffff005cf4d0c: 0xd0ffbb0a,        # adrp x10, 0xfffffff005456000（BlockType 分发表）
+    0xfffffff005cf4d10: 0x91331d4a,        # add x10, x10, #0xcc7
+    0xfffffff005cf4d14: 0x1000008b,        # adr x11, 0xfffffff005cf4d24
+    0xfffffff005cf4d18: 0x3869694c,        # ldrb w12, [x10, x9]
+    0xfffffff005cf4d1c: 0x8b0c096b,        # add x11, x11, x12, lsl #2
+    0xfffffff005cf4d20: 0xd61f0160,        # br x11
+    0xfffffff005cf4d24: 0xf94d3900,        # ldr x0, [x8, #0x1a70]
+    0xfffffff005cf4dc0: 0xaa1603e0,        # block 0x3f dispatch target: mov x0, x22
+    0xfffffff005cf4dc4: 0x9400c053,        # bl 0xfffffff005d24f10
+    0xfffffff005cf4dc8: 0xaa0003e1,        # mov x1, x0
+    0xfffffff005cf4dcc: 0xf94d3a60,        # ldr x0, [x19, #0x1a70]
+    0xfffffff005cf4dd4: 0x7100083f,        # cmp w1, #2
+    # AppleMobileDispH9P / AppleMobileADBE0 set_digital_out_mode_gated
+    0xfffffff005d0de18: 0xa9bd57f6,        # stp x22, x21, [sp, #-0x30]!
+    0xfffffff005d0de1c: 0xa9014ff4,        # stp x20, x19, [sp, #0x10]
+    0xfffffff005d0de20: 0xa9027bfd,        # stp x29, x30, [sp, #0x20]
+    0xfffffff005d0de24: 0x910083fd,        # add x29, sp, #0x20
+    0xfffffff005d0de28: 0xaa0203f3,        # mov x19, x2
+    0xfffffff005d0de2c: 0xaa0103f4,        # mov x20, x1
+    0xfffffff005d0de30: 0xaa0003f5,        # mov x21, x0
+    0xfffffff005d0de34: 0x5282f108,        # mov w8, #0x1788
+    0xfffffff005d0de38: 0x38686808,        # ldrb w8, [x0, x8]
+    0xfffffff005d0de3c: 0x34000268,        # cbz w8, 0xfffffff005d0de88
+    0xfffffff005d0de40: 0xf94d62a0,        # ldr x0, [x21, #0x1ac0]
+    0xfffffff005d0de44: 0x9400180c,        # bl 0xfffffff005d13e74
+    0xfffffff005d0de48: 0x37000060,        # tbnz w0, #0, 0xfffffff005d0de54
+    0xfffffff005d0de54: 0xf94b06a0,        # ldr x0, [x21, #0x1608]
+    0xfffffff005d0de58: 0x2a1403e2,        # mov w2, w20
+    0xfffffff005d0de5c: 0x2a1303e3,        # mov w3, w19
+    0xfffffff005d0de60: 0xf9400008,        # ldr x8, [x0]
+    0xfffffff005d0de64: 0xf9407506,        # ldr x6, [x8, #0xe8]
+    0xfffffff005d0de70: 0xd2800004,        # mov x4, #0
+    0xfffffff005d0de74: 0xd2800005,        # mov x5, #0
+    0xfffffff005d0de84: 0xd61f00c0,        # br x6
+    0xfffffff005d0de88: 0xd0008268,        # adrp x8, 0xfffffff006d5b000
+    0xfffffff005d0de8c: 0xf947e908,        # ldr x8, [x8, #0xfd0]
+    0xfffffff005d0de90: 0xf942ed03,        # ldr x3, [x8, #0x5d8]
+    0xfffffff005d0de94: 0xaa1503e0,        # mov x0, x21
+    0xfffffff005d0de98: 0xaa1403e1,        # mov x1, x20
+    0xfffffff005d0de9c: 0xaa1303e2,        # mov x2, x19
+    0xfffffff005d0dea8: 0xa8c357f6,        # ldp x22, x21, [sp], #0x30
+    # J71 cred_free / SMR callback
+    0xfffffff0075f8934: 0x940000ff,        # bl 0xfffffff0075f8d30（引用计数归零）
+    0xfffffff0075f8d30: 0xa9bc5ff8,        # stp x24, x23, [sp, #-0x40]!
+    0xfffffff0075f8d44: 0xaa0003f3,        # mov x19, x0（cred）
+    0xfffffff0075f8d48: 0xd538d097,        # mrs x23, tpidr_el1（SMR 线程状态）
+    0xfffffff0075f8d7c: 0x91004014,        # add x20, x0, #0x10
+    0xfffffff0075f8d90: 0xaa1503e0,        # mov x0, x21
+    0xfffffff0075f8d9c: 0x97f11199,        # bl 0xfffffff00723d400
+    0xfffffff0075f8dbc: 0x97f111e3,        # bl 0xfffffff00723d548
+    0xfffffff0075f8df4: 0x91006261,        # add x1, x19, #0x18
+    0xfffffff0075f8dfc: 0x913c0000,        # add x0, x0, #0xf00
+    0xfffffff0075f8e00: 0x10000163,        # adr x3, 0xfffffff0075f8e2c（SMR callback）
+    0xfffffff0075f8e08: 0x52801b02,        # mov w2, #0xd8
+    0xfffffff0075f8e1c: 0x17f10d58,        # b 0xfffffff00723c37c（smr_call）
+    0xfffffff0075f8e2c: 0xd10143ff,        # callback sub sp, sp, #0x50
+    0xfffffff0075f8e40: 0xf85f0013,        # ldur x19, [x0, #-0x10]
+    0xfffffff0075f8e98: 0x71001d1f,        # cmp w8, #7
+    0xfffffff0075f8ef4: 0x528000e0,        # mov w0, #7（zfree_ro zone）
+    0xfffffff0075f8f04: 0x97f4d549,        # bl 0xfffffff00732e428
+    0xfffffff0075f8f18: 0xa9447bfd,        # ldp x29, x30, [sp, #0x40]
+    # kauth_cred_update / kauth_cred_derive：x0=parent cred，x1=derive block，返回 kauth_cred_t
+    0xfffffff0075f93c8: 0xd102c3ff,        # sub sp, sp, #0xb0
+    0xfffffff0075f93d8: 0xaa0003f3,        # mov x19, x0（保存 parent cred）
+    0xfffffff0075f93e4: 0x3cc38000,        # ldur q0, [x0, #0x38]（复制 cred model）
+    0xfffffff0075f9414: 0xf9403c08,        # ldr x8, [x0, #0x78]（复制 cr_label）
+    0xfffffff0075f9424: 0xf9400828,        # ldr x8, [x1, #0x10]（derive block invoke）
+    0xfffffff0075f9428: 0x910003e2,        # mov x2, sp（model 输出）
+    0xfffffff0075f942c: 0xaa0103e0,        # mov x0, x1（block 作为 x0）
+    0xfffffff0075f9430: 0xaa1303e1,        # mov x1, x19（parent cred 作为回调 x1）
+    0xfffffff0075f9434: 0xd63f0100,        # blr x8（derive callback）
+    0xfffffff0075f9438: 0x340000c0,        # cbz w0, unchanged/ref path
+    0xfffffff0075f9444: 0x97fffa4f,        # bl 0xfffffff0075f7d80（kauth_cred_alloc）
+    0xfffffff0075f94e0: 0xaa1303e0,        # mov x0, x19（返回 cred）
+    0xfffffff0075f94f0: 0xd65f03c0,        # ret
+    0xfffffff0075f9504: 0x528000e0,        # mov w0, #7（alloc 失败释放 zone）
+    0xfffffff007637ff8: 0xa901abe9,        # caller builds derive block
+    0xfffffff007638008: 0x97ff04f0,        # bl 0xfffffff0075f93c8
+    0xfffffff007638184: 0x97ff0491,        # second caller bl 0xfffffff0075f93c8
+    # kauth_cred_proc_update：proc credential replacement loop
+    0xfffffff0075f9510: 0xd10443ff,        # sub sp, sp, #0x110
+    0xfffffff0075f9530: 0xaa0203f9,        # mov x25, x2（derive block）
+    0xfffffff0075f9534: 0xb90017e1,        # str w1, [sp, #0x14]（action）
+    0xfffffff0075f9538: 0xaa0003f4,        # mov x20, x0（proc）
+    0xfffffff0075f953c: 0x97fffd03,        # bl 0xfffffff0075f8948（kauth_cred_proc_ref）
+    0xfffffff0075f9540: 0xaa0003f3,        # mov x19, x0（current cred）
+    0xfffffff0075f9550: 0x9103229b,        # add x27, x20, #0xc8（proc cred lock/state）
+    0xfffffff0075f9554: 0x9103029c,        # add x28, x20, #0xc0（proc cred lock/state）
+    0xfffffff0075f9598: 0xf9400b28,        # ldr x8, [x25, #0x10]（derive block invoke）
+    0xfffffff0075f959c: 0x910063e2,        # add x2, sp, #0x18（model 输出）
+    0xfffffff0075f95a0: 0xaa1903e0,        # mov x0, x25（block）
+    0xfffffff0075f95a4: 0xaa1303e1,        # mov x1, x19（parent cred）
+    0xfffffff0075f95a8: 0xd63f0100,        # blr x8（derive callback）
+    0xfffffff0075f95ac: 0x36001c00,        # tbz w0, #0（无变更路径）
+    0xfffffff0075f95b8: 0x97fff9f2,        # bl 0xfffffff0075f7d80（kauth_cred_alloc）
+    0xfffffff0075f97f4: 0x36001928,        # tbz w8, #0（proc 锁更新失败重试）
+    0xfffffff0075f9900: 0x52800020,        # mov w0, #1（凭据已替换）
+    0xfffffff0075f9ac4: 0x52800000,        # mov w0, #0（无变更）
+    0xfffffff0075f9928: 0xd65f03c0,        # ret
+    0xfffffff00761772c: 0x52800001,        # caller action=PROC_SETTOKEN_NONE
+    0xfffffff007617730: 0x97ff8778,        # bl 0xfffffff0075f9510
+    0xfffffff007617820: 0x52800041,        # caller action=2
+    0xfffffff007617824: 0x97ff873b,        # bl 0xfffffff0075f9510
+    0xfffffff00761b44c: 0x52800001,        # caller action=PROC_SETTOKEN_NONE
+    0xfffffff00761b450: 0x97ff7830,        # bl 0xfffffff0075f9510
+    0xfffffff00762c0a8: 0xaa1603e0,        # caller x0=proc
+    0xfffffff00762c0ac: 0x52800061,        # caller action=3
+    0xfffffff00762c0b0: 0xaa1703e2,        # caller x2=derive block
+    0xfffffff00762c0b4: 0x97ff3517,        # bl 0xfffffff0075f9510
+    # set_security_token：proc + cred -> audit/security token update
+    0xfffffff007638900: 0xd10243ff,        # sub sp, sp, #0x90
+    0xfffffff007638920: 0xaa0103f5,        # mov x21, x1（cred）
+    0xfffffff007638924: 0xaa0003f3,        # mov x19, x0（proc）
+    0xfffffff00763892c: 0xf9404028,        # ldr x8, [x1, #0x80]（cred audit）
+    0xfffffff007638958: 0xb940010a,        # ldr w10, [x8]
+    0xfffffff00763895c: 0xb9402aa9,        # ldr w9, [x21, #0x28]
+    0xfffffff007638974: 0xaa1303e0,        # mov x0, x19
+    0xfffffff007638978: 0x97ffd722,        # bl 0xfffffff00762e600（proc token context）
+    0xfffffff00763897c: 0xaa0003f6,        # mov x22, x0
+    0xfffffff0076389dc: 0x910043e2,        # add x2, sp, #0x10（token payload）
+    0xfffffff0076389e0: 0xaa1403e1,        # mov x1, x20（token context）
+    0xfffffff0076389e4: 0x97f04b33,        # bl 0xfffffff00724b6b0（security token sink）
+    0xfffffff0076389e8: 0x7100001f,        # cmp w0, #0
+    0xfffffff0076389ec: 0x1a9f07e0,        # cset w0, ne（返回状态）
+    0xfffffff007638a0c: 0xd65f03c0,        # ret
+    0xfffffff0075f9824: 0x9400fc37,        # kauth_cred_proc_update action=3 调用
+    0xfffffff0075f99d8: 0x9400fbca,        # kauth_cred_proc_update action=2 调用
+    0xfffffff00761e098: 0x94006a1a,        # exec/credential 调用
+    0xfffffff0076278c8: 0x9400440e,        # fork credential 调用
+    0xfffffff00762790c: 0x940043fd,        # fork credential 调用
+    # kauth_cred_setresgid / model_setresgid：更新 egid、rgid、svgid 并返回 changed
+    0xfffffff0075f9c3c: 0x3101945f,        # cmn w2, #0x65（egid == KAUTH_GID_NONE）
+    0xfffffff0075f9c44: 0xb9402808,        # ldr w8, [x0, #0x28]（cr_groups[0]/egid）
+    0xfffffff0075f9c60: 0x7940480a,        # ldrh w10, [x0, #0x24]（group count）
+    0xfffffff0075f9c6c: 0x9100b009,        # add x9, x0, #0x2c（groups[]）
+    0xfffffff0075f9c74: 0xb940012b,        # ldr w11, [x9]（查找 egid）
+    0xfffffff0075f9c8c: 0xb9002802,        # str w2, [x0, #0x28]（写 egid）
+    0xfffffff0075f9c90: 0xb9407408,        # ldr w8, [x0, #0x74]（cr_flags）
+    0xfffffff0075f9c98: 0x12800c89,        # mov w9, #-0x65（KAUTH_UID_NONE）
+    0xfffffff0075f9c9c: 0x290e2009,        # stp w9, w8, [x0, #0x70]（gmuid/flags）
+    0xfffffff0075f9cb8: 0xb9406809,        # ldr w9, [x0, #0x68]（cr_rgid）
+    0xfffffff0075f9cc4: 0xb9006801,        # str w1, [x0, #0x68]（写 rgid）
+    0xfffffff0075f9cd4: 0xb9406c09,        # ldr w9, [x0, #0x6c]（cr_svgid）
+    0xfffffff0075f9ce0: 0xb9006c03,        # str w3, [x0, #0x6c]（写 svgid）
+    0xfffffff0075f9ce8: 0xaa0803e0,        # mov x0, x8（返回 changed）
+    0xfffffff0075f9cec: 0xd65f03c0,        # ret
+    0xfffffff00761d780: 0xb9400ec1,        # caller loads GID update value
+    0xfffffff00761d784: 0xaa1303e0,        # caller x0=cred model
+    0xfffffff00761d788: 0xaa0103e2,        # caller w1 -> x2 (egid)
+    0xfffffff00761d78c: 0xaa0103e3,        # caller w1 -> x3 (svgid)
+    0xfffffff00761d790: 0x97ff712b,        # bl 0xfffffff0075f9c3c
+    0xfffffff00761d794: 0x2a000294,        # orr w20, w20, w0（合并 changed）
+    # ipc_object_copyin（xnu-10063）：入口保存 x0..x6，返回 x0=kern_return_t
+    0xfffffff0071ea194: 0xd10343ff,        # sub sp, sp, #0xd0
+    0xfffffff0071ea198: 0xa9076ffc,        # stp x28, x27, [sp, #0x70]
+    0xfffffff0071ea1b4: 0xaa0503fb,        # mov x27, x5
+    0xfffffff0071ea1b8: 0xaa0403fa,        # mov x26, x4
+    0xfffffff0071ea1bc: 0xaa0303f7,        # mov x23, x3
+    0xfffffff0071ea1c0: 0xaa0203f6,        # mov x22, x2
+    0xfffffff0071ea1c4: 0xaa0103f3,        # mov x19, x1
+    0xfffffff0071ea1c8: 0xaa0003f8,        # mov x24, x0
+    0xfffffff0071ea220: 0x9100e3e2,        # add x2, sp, #0x38（lookup 输出）
+    0xfffffff0071ea224: 0xaa1803e0,        # mov x0, x24（space）
+    0xfffffff0071ea228: 0xaa1303e1,        # mov x1, x19（name）
+    0xfffffff0071ea22c: 0x940019d8,        # bl 0xfffffff0071f098c
+    0xfffffff0071ea254: 0xaa1803e0,        # mov x0, x24（space）
+    0xfffffff0071ea258: 0xaa1303e1,        # mov x1, x19（name）
+    0xfffffff0071ea25c: 0xaa1603e3,        # mov x3, x22（disposition）
+    0xfffffff0071ea260: 0xaa1903e4,        # mov x4, x25（option flags）
+    0xfffffff0071ea264: 0xaa1703e5,        # mov x5, x23（object/output arg）
+    0xfffffff0071ea268: 0x940021ff,        # bl 0xfffffff0071f2a64
+    0xfffffff0071ea340: 0xaa1403e0,        # mov x0, x20（kern_return_t）
+    # xnu-10063 posix_spawn 调用者：current_task->itk_space +0x300，name，disp=0x13，out=&sp-0xd0，flags=1
+    0xfffffff00761b390: 0xf9418300,        # ldr x0, [x24, #0x300]
+    0xfffffff00761b394: 0xd10343a3,        # sub x3, x29, #0xd0
+    0xfffffff00761b398: 0x52800262,        # mov w2, #0x13
+    0xfffffff00761b39c: 0xd2800004,        # mov x4, #0
+    0xfffffff00761b3a0: 0xd2800005,        # mov x5, #0
+    0xfffffff00761b3a4: 0x52800026,        # mov w6, #1
+    0xfffffff00761b3a8: 0x97ef3b7b,        # bl 0xfffffff0071ea194
+    0xfffffff00761b3ac: 0x350013c0,        # cbnz w0, error path
+    # ipc_object_copyout：x0=space，x1=object，w2=disposition，x3=name/output pointer；返回 kern_return_t
+    0xfffffff0071eb140: 0xd10143ff,        # sub sp, sp, #0x50
+    0xfffffff0071eb144: 0xa9015ff8,        # stp x24, x23, [sp, #0x10]
+    0xfffffff0071eb148: 0xa90257f6,        # stp x22, x21, [sp, #0x20]
+    0xfffffff0071eb14c: 0xa9034ff4,        # stp x20, x19, [sp, #0x30]
+    0xfffffff0071eb150: 0xa9047bfd,        # stp x29, x30, [sp, #0x40]
+    0xfffffff0071eb154: 0x910103fd,        # add x29, sp, #0x40
+    0xfffffff0071eb158: 0xaa0303f3,        # mov x19, x3（name/output）
+    0xfffffff0071eb15c: 0xaa0103f4,        # mov x20, x1（object）
+    0xfffffff0071eb160: 0x7100485f,        # cmp w2, #0x12
+    0xfffffff0071eb164: 0x540001e0,        # b.eq type 0x12 path
+    0xfffffff0071eb168: 0x7100445f,        # cmp w2, #0x11
+    0xfffffff0071eb170: 0xb9400288,        # ldr w8, [x20]
+    0xfffffff0071eb178: 0x52800017,        # mov w23, #0（成功输出状态初始化）
+    0xfffffff0071eb1a8: 0xaa1403e0,        # mov x0, x20（object 操作）
+    0xfffffff0071eb1b0: 0x52800017,        # mov w23, #0（另一成功路径）
+    0xfffffff0071eb274: 0xb9000277,        # str w23, [x19]（写回 name/output）
+    0xfffffff0071eb288: 0x910143ff,        # add sp, sp, #0x50
+}
+
+# 待验证：名字 -> 缺少的证据
+PENDING = {
+    # SITES（15）
+    "cred_create": "iOS 17 kauth_cred_create 不再内联 alloc/写 audit_default_se（凭据走 zalloc_ro 区 7 + SMR 哈希），T7001 式挂钩点不存在；需改挂钩方案",
+    "cred_dup1": "同上：kauth_cred_update 内联 dup 的写 cr_audit 位置未定位，xnu-10063 结构不同",
+    "cred_dup2": "同上：kauth_cred_copy_real 未定位",
+    "iogpu_newuc": ("J71 kernelcache.macho 中 IOGraphicsAccelerator2/IOGraphicsAccelerator 字符串均为 0 命中；"
+                    "__PRELINK_INFO 仅确认 IOGPUFamily（0xfffffff0054e09c0, size 0x78a4）与 AGXG9P "
+                    "（0xfffffff0054e8280, size 0xd246，类 AGXAcceleratorG9P_A0/B0）。T7001 契约原字 "
+                    "0xd10543ff（sub sp, sp, #0x150）在这两个 J71 kext image 范围均为 0 命中；内核符号表仅有 "
+                    "IOService::newUserClient 通用重载（0xfffffff0077b7ce4/0x77b7f58/0x77cd3dc/0x77cd440），"
+                    "未能归属 IOGraphicsAccelerator2 的入口、原指令或寄存器契约，保持 PENDING。"),
+    "iogpu_dev": ("J71 kernelcache.macho 仅见 AGXG9P/IOGPU 类字符串（AGXDeviceUserClient、RAGXDeviceUserClient、"
+                  "NAGXAcceleratorG、AGXCommandQueue），没有 `AGXDevice::getTargetAndMethodForIndex` 签名或符号；"
+                  "nm 仅有通用 `IOUserClient::getTargetAndMethodForIndex`（0xfffffff007825564/0x7829d64）和 RootDomainUserClient 版本。"
+                  "AGXG9P __TEXT_EXEC（0xfffffff005fec000..0xfffffff00605285c）内 T7001 原字 `0xa9bd57f6` 有 144 个命中，"
+                  "未能从字符串、调用关系或参数使用唯一归属 AGXDevice，地址与寄存器契约缺失，保持 PENDING。"),
+    "iogpu_shared": "AGXSharedUserClient::externalMethod 未定位",
+    "iogpu_queue": "AGXCommandQueue::externalMethod 未定位",
+    "clcd_swap": ("J71 kernelcache.macho 确有字符串 `CLCDTransaction size mismatch.  Returning error 0x%X.` "
+                   "（IOMobileFramebufferUserClient.cpp），但无法归属到唯一大小检查入口：IOMFB kext 内 `sub sp, sp, #0x40` "
+                   "有 129 个命中；候选 0xfffffff005cbf77c 仅处理 w0 枚举并调用 0xfffffff005cbdea4/0x5cbe05c，"
+                   "不是 transaction 检查；相关日志分支 0xfffffff005cc0a94 属于另一个 `sub sp, sp, #0x80` 的枚举/switch 辅助函数。"
+                   "IOMFB 文本未找到 `cmp #0x320` 或 `cmp #0x318`，因此尚不能确认 J71 的 CLCDTransaction 大小、地址、原指令或寄存器契约，保持 PENDING。"),
+    "nvram_perm": ("J71 无 T7001 式 adrp/add x8=&默认项：查表是循环 x20=表头 -> strcmp(name, x22) -> ldr x0,[x20,#24]! / cbnz，"
+                   "落到 NULL 即默认项，出口 0xfffffff00781604c ldr x25,[x20,#8]。变量名在 x22、输出在 x20，"
+                   "与共用 hooks.S hk_nvram_perm（x21 入、x8 出、2 字非重放）不兼容；需要为 T8010 改跳板（候选挂 0xfffffff00781604c，重放 ldr）——需你决定"),
+    "sugid_uid": ("J71 kernelcache.macho 无 `exec_handle_sugid`、`handle_mac_transition`、`leave_sugid_clear` 字符串或符号；"
+                   "已知 `exec_mach_imgact`（0xfffffff007615b28）CFG 片段 0x7615b28..0x76164f4 内，"
+                   "T7001 契约原字 `0x52800017`（mov w23,#0）与 `0x52800037` 均为 0 命中。全内核虽有 858 处 "
+                   "`0x52800017`，但没有可归属 exec_handle_sugid/handle_mac_transition 的唯一调用关系、字符串或寄存器契约，保持 PENDING。"),
+    "sugid_gid": "同上",
+    "sugid_mac": "同上",
+    # DEFINES（SPAWN_* 已确认）
+    "DEFINES": "xnu-10063 结构偏移（含 audit_session.c 写死的 CRED_*/PROC_TASK/TASK_ITK_SPACE/PORT_KOBJECT）与 SUGID_PROC/SUGID_VATTR 等未确认",
+    # SYMBOLS（16 未导出）
+    "audit_default_se": "未导出，iOS 17 是否仍有该全局未确认",
+    "ipc_kobject_make_send_lazy_alloc_port": ("J71 无该符号/字符串；ipc_kobject 邻近候选 `0xfffffff0071eea1c`（sub sp,#0x80，"
+                                               "含 ipc_kobject_ops_array 分派与对象引用计数）及 `0xfffffff0071eee24`（sub sp,#0x30，"
+                                               "含对象释放/引用链处理）均可能是相关 ipc_kobject 辅助函数，但未能从调用关系、参数使用或返回值唯一确认哪个是 "
+                                               "make_send_lazy_alloc_port，也无法确认参数寄存器/返回语义，保持 PENDING。"),
+    "ipc_port_lock": ("J71 kernelcache.macho 无 `ipc_port_lock` 符号或字符串；定向核对 ipc_object_copyin/copyout 及其邻近 ipc_kobject 路径时，"
+                      "仅见内联 ldxr/ldaxr + stxr/stlxr 锁序列与其他辅助调用，未发现可归属的 out-of-line 入口，"
+                      "因此地址、入口原指令、参数寄存器和返回语义均缺失，保持 PENDING。"),
+    "ipc_kobject_dealloc_port_and_unlock": "未导出，未定位",
+    "kauth_cred_setresuid": "未导出，未定位",
+}
+
+
+# T7001 表里有、但共用源文件（xnu/*.c、hooks.S）不引用的符号：grep 无引用，链接不需要，不填
+UNUSED = {"unix_syscall_return"}
+
+
+def verify(data, word):
+    """逐字核对 FINGERPRINTS 与 SITES/WORDS 原指令；data 为内核字节，word(va) 读一条指令。"""
+    if KERNEL_VERSION not in data:
+        raise ValueError("T8010 xnu_sites：宿主内核版本串不符")
+    for va, expect in FINGERPRINTS.items():
+        got = word(va)
+        if got != expect:
+            raise ValueError(f"T8010 xnu_sites：FINGERPRINT @ {va:#x} 期望 {expect:#010x}，实际 {got:#010x}")
+    for name, s in SITES.items():
+        for i, expect in enumerate(s["words"]):
+            if word(s["site"] + 4 * i) != expect:
+                raise ValueError(f"T8010 xnu_sites：挂钩点 {name} @ {s['site'] + 4 * i:#x} 原指令不符")
+    for name, (va, old, _) in WORDS.items():
+        if word(va) != old:
+            raise ValueError(f"T8010 xnu_sites：{name} @ {va:#x} 原指令不符")

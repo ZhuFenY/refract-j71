@@ -60,16 +60,32 @@ def amfi(kernel, ksyms):
     def bls(v):
         return [_target(x) for x in bodies[v] if x.mnemonic == "bl"]
 
-    ce = _one([v for v, t in txt.items()
-               if "mov x19, x2" in t and "mov x0, x1" in t and len(bls(v)) == 2
-               and sum(1 for s in t if s.startswith("blr")) == 2
-               and t.index("mov x0, x1") < next(i for i, s in enumerate(t) if s.startswith("bl "))],
-              "copyEntitlement(ucred)")
-    get_ents = bls(ce)[0]
-    csi = _one([v for v, t in txt.items()
-                if bls(v) == [get_ents] and "mov x0, x1" in t and not any(s.startswith("blr") for s in t)
-                and any(x.mnemonic == "b" for x in bodies[v])],
-               "copySigningIdentifier(ucred)")
+    legacy_ce = [v for v, t in txt.items()
+                 if "mov x19, x2" in t and "mov x0, x1" in t and len(bls(v)) == 2
+                 and sum(1 for s in t if s.startswith("blr")) == 2
+                 and t.index("mov x0, x1") < next(i for i, s in enumerate(t) if s.startswith("bl "))]
+    if legacy_ce:
+        ce = _one(legacy_ce, "copyEntitlement(ucred)")
+        get_ents = bls(ce)[0]
+        csi = _one([v for v, t in txt.items()
+                    if bls(v) == [get_ents] and "mov x0, x1" in t and not any(s.startswith("blr") for s in t)
+                    and any(x.mnemonic == "b" for x in bodies[v])],
+                   "copySigningIdentifier(ucred)")
+    else:
+        # iOS 17.7.11（T8010）编译出的形态：asDict 和两次虚调用被内联进一个 helper，
+        # copyEntitlement/copySigningIdentifier 都只剩一次 bl getEntitlements + 尾跳；
+        # 两者中 copySigningIdentifier 不保存 name 参数，所以没有 mov x19, x2。
+        csi = _one([v for v, t in txt.items()
+                    if len(bls(v)) == 1 and "mov x0, x1" in t and "mov x19, x2" not in t
+                    and not any(s.startswith("blr") for s in t)
+                    and any(x.mnemonic == "b" for x in bodies[v])],
+                   "copySigningIdentifier(ucred)")
+        get_ents = bls(csi)[0]
+        ce = _one([v for v, t in txt.items()
+                   if "mov x19, x2" in t and "mov x0, x1" in t and bls(v) == [get_ents]
+                   and not any(s.startswith("blr") for s in t)
+                   and any(x.mnemonic == "b" for x in bodies[v])],
+                  "copyEntitlement(ucred)")
     funcs = p.functions()
     reg = ksyms["_mac_policy_register"]
 

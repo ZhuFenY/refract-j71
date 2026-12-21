@@ -87,16 +87,35 @@ class Ramdisk:
         wait_mode(irecovery, "DFU", 10)
 
     # ---- 引导 ramdisk ----
-    def ensure_images(self):
+    def ensure_images(self, kernel_patch=True):
         """镜像缺失时现场生成 SSHRD 镜像（版本按设备，Linux 上替换 PlistBuddy 调用）。
 
-        sshrd.sh 固定输出到它旁边的 sshramdisk/：先把那里已有的挪开，生成后搬进本设备目录（state/<设备>/sshramdisk）。"""
+        sshrd.sh 固定输出到它旁边的 sshramdisk/：先把那里已有的挪开，生成后搬进本设备目录（state/<设备>/sshramdisk）。
+        kernel_patch=False 跳过设备独有的 ramdisk 内核补丁，只供 SSH 只读操作（如提取 IM4M）使用；
+        生成结果用 .kernel_patch 记录所用补丁名，避免这种极简 ramdisk 被安装流程静默复用。"""
         rd_dir = self.ctx.t["ramdisk_dir"]
         required = ["iBSS", "iBEC", "ramdisk", "devicetree", "trustcache", "kernelcache"]
+        patch_name = self.ctx.t.get("ramdisk_kernel_patch") if kernel_patch else None
+        marker = os.path.join(rd_dir, ".kernel_patch")
+
+        def recorded_patch():
+            try:
+                with open(marker, encoding="utf-8") as source:
+                    return source.read().strip()
+            except OSError:
+                return None
 
         def missing():
-            return [name for name in required
-                    if not os.path.isfile(os.path.join(rd_dir, f"{name}.img4"))]
+            absent = [name for name in required
+                      if not os.path.isfile(os.path.join(rd_dir, f"{name}.img4"))]
+            recorded = recorded_patch()
+            if not absent and recorded is not None:
+                wanted = patch_name or ""
+                patched = self.ctx.t.get("ramdisk_kernel_patch")
+                # 只读请求可以复用已经打了补丁的 ramdisk，但安装流程绝不能复用极简版
+                if recorded != wanted and not (not kernel_patch and recorded == patched):
+                    absent.append(f".kernel_patch({recorded or 'none'} != {wanted or 'none'})")
+            return absent
 
         if not missing():
             return
@@ -126,13 +145,14 @@ class Ramdisk:
             contents = re.sub(r'\.\./"\$oscheck"/pzb -g (.+) "\$ipswurl"$',
                               lambda m: f"unzip -o -j -q {shlex.quote(local)} {m.group(1)}",
                               contents, flags=re.M)
-        kernel_patch = self.ctx.t.get("ramdisk_kernel_patch")
-        if kernel_patch:
+        if not patch_name and self.ctx.t.get("ramdisk_kernel_patch"):
+            log.log("只读用途：跳过尚未完成的 ramdisk 内核补丁，只生成 SSH 环境。")
+        if patch_name:
             # KPloosh 之后、kerneldiff 之前给 ramdisk 内核加设备补丁（模块以 __main__ 原地改 raw）
             root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
             contents = re.sub(r'^(.*KPlooshFinder work/kcache\.raw work/kcache\.patched)$',
                               lambda m: f"{m.group(1)}\ncd {shlex.quote(root)} && {shlex.quote(sys.executable)} -m "
-                                        f"{kernel_patch} {shlex.quote(sshrd)}/work/kcache.patched; cd - >/dev/null",
+                                        f"{patch_name} {shlex.quote(sshrd)}/work/kcache.patched; cd - >/dev/null",
                               contents, flags=re.M)
         if contents != original:
             descriptor, script_to_run = tempfile.mkstemp(
@@ -154,6 +174,9 @@ class Ramdisk:
                 os.rename(parked, default_dir)
         if result.returncode != 0:
             log.die(f"SSHRD 镜像生成失败，退出码 {result.returncode}")
+        os.makedirs(rd_dir, exist_ok=True)
+        with open(marker, "w", encoding="utf-8") as target:
+            target.write((patch_name or "") + "\n")
         still_missing = missing()
         if still_missing:
             log.die("SSHRD 镜像生成后仍缺少: " +
@@ -169,10 +192,10 @@ class Ramdisk:
             manifest = plistlib.loads(archive.read("BuildManifest.plist"))
         return path if manifest.get("ProductVersion") == version else None
 
-    def boot(self):
+    def boot(self, kernel_patch=True):
         """发送 SSHRD 启动链（iBSS→iBEC→ramdisk→DT→TC→KC→bootx），然后起 iproxy。"""
         rd = self.ctx.t["ramdisk_dir"]
-        self.ensure_images()
+        self.ensure_images(kernel_patch=kernel_patch)
         rd_dir = self.ctx.local(rd)
         irecovery = self.ctx.tool("irecovery")
 
@@ -427,14 +450,14 @@ class Ramdisk:
         self.ctx._ssh = self
         return True
 
-    def ensure(self):
+    def ensure(self, kernel_patch=True):
         """保证 SSH 可用（iproxy 可能被 rootfs 流式拷贝杀掉）；设备在 DFU 时先引导 ramdisk。"""
         self.start_proxy()
         if not self._alive():
             q = run([self.ctx.tool("irecovery"), "-q"], check=False, timeout=10).stdout or b""
             if b"MODE: DFU" in q:
                 log.log("设备在 DFU，先引导 SSH ramdisk…")
-                self.boot()
+                self.boot(kernel_patch=kernel_patch)
             else:
                 self.wait_ssh()
         self.ctx._ssh = self
