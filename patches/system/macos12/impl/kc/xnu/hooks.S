@@ -293,30 +293,58 @@ _hk_adbe_setmode_back:
 // FindMy、安装器写的 Mac 变量（Mac 固件开机用，iOS 的 iBoot 不读）把分区塞满后，睡眠存 ART 写不进去，
 // AppleSEPManager panic "Error (-536870212) capturing sleep ART"。
 // x21 = 变量名，出口 x8 = 权限项；只用 x8-x10、x16、x17。
-.globl _hk_nvram_perm
-_hk_nvram_perm:
+.macro NVRAM_PERM name, name_reg, item_reg, out_reg, kernel_sym, default_sym, j71
+ .globl _hk_\name
+_hk_\name:
     adr x9, .Lnvram_mac_vars
 1:  ldrb w10, [x9]
     cbz w10, 4f
-    mov x16, x21
+    mov x16, \name_reg
 2:  ldrb w10, [x9], #1
     ldrb w17, [x16], #1
     cmp w10, w17
     b.ne 3f
     cbnz w10, 2b
-    adrp x8, nvram_perm_kernel_only
-    add x8, x8, :lo12:nvram_perm_kernel_only
+    .if \j71
+    adrp x16, \default_sym
+    add x16, x16, :lo12:\default_sym
+    cmp \item_reg, x16
+    b.ne 5f
+    adrp \item_reg, \kernel_sym
+    add \item_reg, \item_reg, :lo12:\kernel_sym
+    .else
+    adrp \out_reg, \kernel_sym
+    add \out_reg, \out_reg, :lo12:\kernel_sym
+    .endif
     b 5f
 3:  cbz w10, 1b
 6:  ldrb w10, [x9], #1
     cbnz w10, 6b
     b 1b
-4:  adrp x8, nvram_perm_default
-    add x8, x8, :lo12:nvram_perm_default
+4:
+    .if \j71
+    b 5f
+    .else
+    adrp \out_reg, \default_sym
+    add \out_reg, \out_reg, :lo12:\default_sym
+    .endif
 5:
-.globl _hk_nvram_perm_back
-_hk_nvram_perm_back:
+    .if \j71
+ .globl _hk_\name\()_orig
+_hk_\name\()_orig:
     nop
+    .endif
+ .globl _hk_\name\()_back
+_hk_\name\()_back:
+    nop
+.endm
+
+// T7001/J81：x21 变量名、x8 权限项、2 字非重放行为；T8010 只通过 DEFINES 选择 J71 版本。
+#ifdef NVRAM_PERM_J71
+NVRAM_PERM nvram_perm, x22, x20, x25, nvram_perm_kernel_only, nvram_perm_default, 1
+#else
+NVRAM_PERM nvram_perm, x21, xzr, x8, nvram_perm_kernel_only, nvram_perm_default, 0
+#endif
 .Lnvram_mac_vars:
     .asciz "BluetoothInfo"
     .asciz "BluetoothUHEDevices"

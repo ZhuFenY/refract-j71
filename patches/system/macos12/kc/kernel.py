@@ -25,7 +25,9 @@ class MacosKernelStep(Patch):
     def apply(self, ctx, art):
         if self.step == "xnu":
             from patches.system.macos12.impl.kc.xnu import build as xnu
-            report = xnu.build(art, ctx.wk("macos_xnu"), importlib.import_module(ctx.t["xnu_sites"]))
+            sites = importlib.import_module(ctx.t["xnu_sites"])
+            mode = ctx.t.get("xnu_build_mode", "normal")
+            report = xnu.build(art, ctx.wk("macos_xnu"), sites, mode=mode)
         elif self.step == "kextport":
             from patches.system.macos12.impl.kc.kextport import build as kextport
             report = kextport.build(art, ctx.wk("macos_kextport"), ctx.derived("mac_kernel"))

@@ -705,11 +705,17 @@ def build_logo(ctx, out):
     """开机 logo：原机 IPSW 里本机型（BuildManifest DeviceClass）的 AppleLogo，用本机 IM4M 签（APTicket 里有它的摘要）。
     iBEC 起来后显示，填上进内核之前的黑屏。"""
     src = ctx.wk("applelogo.im4p")
-    with zipfile.ZipFile(ctx.ipsw_input(ctx.native)) as archive:
-        manifest = plistlib.loads(archive.read("BuildManifest.plist"))
-        identity = next(i for i in manifest["BuildIdentities"]
-                        if i["Info"].get("DeviceClass") == ctx.t["device"]["model"])
-        Path(src).write_bytes(archive.read(identity["Manifest"]["AppleLogo"]["Info"]["Path"]))
+    # A previously extracted logo is sufficient for packaging and avoids
+    # reopening the (multi-gigabyte) native IPSW after cache preparation.
+    cached = Path(ctx.derived_root) / "native-misc" / f"AppleLogo.{ctx.t['device']['id']}.im4p"
+    if cached.is_file() and cached.stat().st_size > 0:
+        shutil.copyfile(cached, src)
+    else:
+        with zipfile.ZipFile(ctx.ipsw_input(ctx.native)) as archive:
+            manifest = plistlib.loads(archive.read("BuildManifest.plist"))
+            identity = next(i for i in manifest["BuildIdentities"]
+                            if i["Info"].get("DeviceClass") == ctx.t["device"]["model"])
+            Path(src).write_bytes(archive.read(identity["Manifest"]["AppleLogo"]["Info"]["Path"]))
     run([ctx.tool("img4"), "-i", src, "-o", out, "-M", ctx.im4m()])
 
 

@@ -41,7 +41,9 @@ typedef _Bool bool;
 #define CRED_AUDIT      0x80
 #define PROC_TASK       0x10
 #define TASK_ITK_SPACE  0x308
+#ifndef PORT_KOBJECT
 #define PORT_KOBJECT    0x48
+#endif
 #define IO_BITS_ACTIVE  0x80000000u
 #define IO_BITS_KOTYPE  0x000003ffu
 #define IKOT_AU_SESSIONPORT 33
@@ -192,7 +194,12 @@ extern void ipc_kobject_register_startup(void *);
 #define TAILQ_ENTRY(type) struct { struct type *tqe_next; struct type **tqe_prev; }
 #define MIN(a, b) ((a) < (b) ? (a) : (b))
 
+#ifdef PROC_TASK_FN
+extern task_t PROC_TASK_FN(proc_t);
+static inline task_t proc_task(proc_t p) { return PROC_TASK_FN(p); }
+#else
 static inline task_t proc_task(proc_t p) { return *(task_t *)((char *)p + PROC_TASK); }
+#endif
 static inline ipc_space_t get_task_ipcspace(task_t t) { return *(ipc_space_t *)((char *)t + TASK_ITK_SPACE); }
 static inline struct au_session *cred_audit(kauth_cred_t c) { return (struct au_session *)((char *)c + CRED_AUDIT); }
 static inline long atomic_add_long(long v, long *p) { return __atomic_fetch_add(p, v, __ATOMIC_SEQ_CST); }

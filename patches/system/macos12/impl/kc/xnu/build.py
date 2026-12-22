@@ -9,8 +9,10 @@ ADBE0 当前数字输出模式：getBlock 块 0x3f 读、setDigitalOutMode 设�
 宿主相关的挂钩点、寄存器、内部函数由设备层的 sites 模块给出（见 patches/device/<设备>/macos12）；
 sysent 与 posix_spawn 端口动作跳转表按特征定位（syscalls.py）。
 """
+import hashlib
 import json
 import struct
+from datetime import datetime, timezone
 from pathlib import Path
 
 from patches.lib import kcc
@@ -36,6 +38,30 @@ ARGS = {483: (3, 12), 293: (2, 8), 337: (6, 28),
         253: (4, 16), 262: (3, 12), 263: (3, 12), 264: (1, 4), 265: (3, 12)}
 RETTYPE = {261: 6, 419: 6, 262: 4}                 # sy_return_type（表项 +16）：SSIZE_T=6，ADDR_T=4；桩是 INT                       # iOS 表项是 ENOSYS 桩，参数个数/字节为 0：(sy_narg, sy_arg_bytes)
 PSPA_AU_SESSION = 2
+BUILD_MODES = ("normal", "experimental-incomplete")
+
+# PENDING entries that are safe to leave out of this experimental link only:
+# they are optional hook sites and have no source-level/link-level dependency.
+# Everything else is deliberately a hard blocker until its address/contract is
+# confirmed or the source is explicitly redesigned.
+EXPERIMENTAL_OPTIONAL_PENDING = frozenset({
+    "iogpu_newuc", "iogpu_dev", "iogpu_queue", "clcd_swap",
+})
+EXPERIMENTAL_REQUIRED_REASONS = {
+    "cred_create": "hooks.S requires CREATE_MODEL/CREATE_NEW and the cred-create hook contract",
+    "cred_dup1": "hooks.S requires DUP1_MODEL/DUP1_NEW and the cred-dup contract",
+    "cred_dup2": "hooks.S requires DUP2_MODEL/DUP2_NEW and the cred-copy contract",
+    "sugid_uid": "hooks.S/setuid.c require a confirmed sugid hook and kauth_cred_setresuid contract",
+    "sugid_gid": "hooks.S requires a confirmed sugid hook and SUGID register contract",
+    "sugid_mac": "hooks.S requires a confirmed sugid hook and MAC-transition contract",
+    "SUGID_PROC": "hooks.S requires SUGID_PROC for sugid hooks",
+    "SUGID_VATTR": "hooks.S requires SUGID_VATTR for sugid hooks",
+    "audit_default_se": "audit_session.c/hooks.S reference the missing audit_default_se symbol",
+    "ipc_kobject_make_send_lazy_alloc_port": "audit_session.c links this IPC helper",
+    "ipc_port_lock": "audit_session.c links this IPC lock helper",
+    "ipc_kobject_dealloc_port_and_unlock": "audit_session.c links this IPC deallocation helper",
+    "kauth_cred_setresuid": "setuid.c links this credential helper",
+}
 
 
 def _b(pc, target):
@@ -55,16 +81,51 @@ def data_slack(kernel):
     return start, seg["vm"] + seg["vs"] - start
 
 
-def build(input_path, output_dir, sites):
-    work = Path(output_dir)
-    work.mkdir(parents=True, exist_ok=True)
-    kernel = Kernel(input_path)
-    if sites.KERNEL_VERSION not in kernel.data:
-        raise ValueError("宿主内核版本与挂钩点表不符")
-    if getattr(sites, "PENDING", None):
-        raise ValueError(f"xnu 挂钩表仍有 {len(sites.PENDING)} 项待验证（{', '.join(sorted(sites.PENDING))}），拒绝构建")
+def _sha256(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _manifest(work, sites, mode, *, status, input_path, fingerprints, skipped, required,
+              output_path=None, error=None):
+    output_sha = _sha256(output_path) if output_path and Path(output_path).is_file() else None
+    manifest = {
+        "target_device": getattr(sites, "TARGET_DEVICE", "unknown"),
+        "firmware": getattr(sites, "TARGET_FIRMWARE", "unknown"),
+        "kernel_version": sites.KERNEL_VERSION.decode(errors="replace"),
+        "build_mode": mode,
+        "status": status,
+        "build_time_utc": datetime.now(timezone.utc).isoformat(),
+        "input_kernel": str(input_path),
+        "input_sha256": _sha256(input_path),
+        "applied_sites": {k: {"site": hex(v["site"]), "words": [hex(x) for x in v["words"]]}
+                          for k, v in sites.SITES.items()},
+        "applied_words": {k: {"address": hex(v[0]), "old": hex(v[1]), "new": hex(v[2])}
+                          for k, v in sites.WORDS.items()},
+        "applied_symbols": {k: hex(v) for k, v in sites.SYMBOLS.items()},
+        "fingerprints": {"result": fingerprints, "count": len(sites.FINGERPRINTS)},
+        "skipped_pending": sorted(skipped),
+        "required_pending": {k: EXPERIMENTAL_REQUIRED_REASONS.get(k, "not allowlisted")
+                              for k in sorted(required)},
+        "output_kernel": str(output_path) if output_path else None,
+        "output_sha256": output_sha,
+        "boot_test_eligible": False,
+        "boot_readiness": "not_ready",
+    }
+    if error:
+        manifest["error"] = error
+    path = Path(work) / "experimental-incomplete-manifest.json"
+    path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
+    return path
+
+
+def _validate_known(kernel, sites):
+    """Validate every already-known fingerprint/site/word/spawn contract."""
     if hasattr(sites, "verify"):
-        sites.verify(kernel.data, lambda va: _word(kernel, va))      # 设备层 FINGERPRINTS 逐字核对，不符 raise ValueError
+        sites.verify(kernel.data, lambda va: _word(kernel, va))
     if not (sites.SITES and sites.WORDS and sites.SPAWN and sites.SYMBOLS):
         raise ValueError("xnu 挂钩表未完成：设备层 xnu_sites 的 SITES/WORDS/SPAWN/SYMBOLS 必须全部填写，拒绝复用其他设备的地址")
     for name, s in sites.SITES.items():
@@ -73,11 +134,48 @@ def build(input_path, output_dir, sites):
             raise ValueError(f"挂钩点 {name} @ {s['site']:#x} 原指令不符")
     for name, (va, old, _) in sites.WORDS.items():
         if _word(kernel, va) != old:
-            raise ValueError(f"{name} @ {va:#x} 原指令不符")
+            raise ValueError(f"挂钩点 {name} @ {va:#x} 原指令不符")
     sp = sites.SPAWN
     for key in ("next", "done"):
         if _word(kernel, sp[key]) != sp[f"{key}_word"]:
             raise ValueError(f"posix_spawn {key} 原指令不符")
+
+
+def build(input_path, output_dir, sites, mode="normal"):
+    if mode not in BUILD_MODES:
+        raise ValueError(f"未知 xnu 构建模式: {mode!r}（可选: {', '.join(BUILD_MODES)}）")
+    work = Path(output_dir)
+    work.mkdir(parents=True, exist_ok=True)
+    kernel = Kernel(input_path)
+    if sites.KERNEL_VERSION not in kernel.data:
+        raise ValueError("宿主内核版本与挂钩点表不符")
+    pending = set(getattr(sites, "PENDING", {}))
+    if mode == "normal" and pending:
+        raise ValueError(f"xnu 挂钩表仍有 {len(sites.PENDING)} 项待验证（{', '.join(sorted(sites.PENDING))}），拒绝构建")
+    if mode == "experimental-incomplete":
+        # Experimental mode still runs every existing fingerprint/site/word check.
+        try:
+            _validate_known(kernel, sites)
+        except Exception as exc:
+            _manifest(work, sites, mode, status="refused", input_path=input_path,
+                      fingerprints="failed", skipped=(), required=pending,
+                      error=str(exc))
+            raise
+        required = pending - EXPERIMENTAL_OPTIONAL_PENDING
+        skipped = pending & EXPERIMENTAL_OPTIONAL_PENDING
+        if required:
+            _manifest(work, sites, mode, status="refused", input_path=input_path,
+                      fingerprints="passed", skipped=skipped, required=required,
+                      error="required PENDING entries block experimental build")
+            details = "; ".join(f"{k}: {EXPERIMENTAL_REQUIRED_REASONS.get(k, 'not allowlisted')}"
+                                for k in sorted(required))
+            raise ValueError(f"experimental-incomplete 拒绝：仍有构建必需 PENDING（{details}）")
+    else:
+        skipped = set()
+        required = pending
+    if mode == "normal":
+        _validate_known(kernel, sites)
+    sp = sites.SPAWN
 
     symbols = {k.lstrip("_"): v for k, v in kernel.symbols().items()}
     symbols.update(sites.SYMBOLS)
@@ -153,8 +251,14 @@ def build(input_path, output_dir, sites):
 
     off = kernel.offset(base, len(code))
     data[off:off + len(code)] = code
-    out = work / "kc.xnu.raw"
+    out = work / ("kc.xnu.experimental-incomplete.raw" if mode == "experimental-incomplete" else "kc.xnu.raw")
     out.write_bytes(data)
     report["output_kernel"] = str(out)
-    (work / "xnu.json").write_text(json.dumps(report, indent=2) + "\n")
+    report["mode"] = mode
+    if mode == "experimental-incomplete":
+        manifest = _manifest(work, sites, mode, status="built", input_path=input_path,
+                             fingerprints="passed", skipped=skipped, required=required,
+                             output_path=out)
+        report["experimental_manifest"] = str(manifest)
+    (work / ("xnu.experimental-incomplete.json" if mode == "experimental-incomplete" else "xnu.json")).write_text(json.dumps(report, indent=2) + "\n")
     return report

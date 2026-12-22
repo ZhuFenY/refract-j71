@@ -11,6 +11,8 @@ PENDING：尚未在 J71 内核里确认的项及缺少的证据；非空时 xnu/
 """
 
 KERNEL_VERSION = b"root:xnu-10063.142.1.703.8~1/RELEASE_ARM64_T8010"
+TARGET_DEVICE = "iPad7,5 / J71bAP / T8010"
+TARGET_FIRMWARE = "iPadOS 17.7.11 / 21H461"
 
 # 挂钩点：site 起始地址、原指令、被替换条数（mid 点不重放；entry/replay 点在跳板里重放第一条）
 SITES = {
@@ -31,6 +33,9 @@ SITES = {
     #   0x615f80 ldr x20, [x8, #0xbe8]（kernproc fallback，与 _current_proc 同一全局）。
     # 0x6161a0 的 mov x20, x0（x20=task）不在到 0x6164f4 的可达子图里。
     "shmexec": dict(site=0xfffffff0076164f4, words=(0x794c2a88,), replay=True),
+    # AGXG9P/RAGXSharedUserClient::externalMethod：J71 先处理 selector < 0x10 的旧字段，
+    # 统一出口在 0x602d410 的 cmp w1,#0x10；与 T7001 契约相同，挂钩点重放该比较。
+    "iogpu_shared": dict(site=0xfffffff00602d410, words=(0x7100403f,), replay=True),
     # reap_child_locked（0xfffffff0076236fc，kern_exit.c，含 "Bad link elm" @line 2809/2811）：
     # 入口 mov x19, x2（flags）、mov x20, x1（child）、mov x22, x0（parent）。
     # 与源码顺序一致：bl 0xfffffff007635d0c（proc_knote_drain 候选，遍历 child 0x5f0 的 knote 链）
@@ -59,6 +64,8 @@ SITES = {
     # AppleMobileDispH9P / AppleMobileADBE0 set_digital_out_mode_gated(uint32_t,uint32_t)：x0=self，x1/x2=两项模式 ID
     # 入口 stp x22, x21, [sp, #-0x30]!；下一函数 0xfffffff005d0deb0 为 set_displayport_mode_gated（指针参数）。
     "adbe_setmode": dict(site=0xfffffff005d0de18, words=(0xa9bd57f6,), replay=True),
+    # J71 verifyPermission common exit：x22=变量名、x20=表项；hk_nvram_perm 重放 ldr x25,[x20,#8]
+    "nvram_perm": dict(site=0xfffffff00781604c, words=(0xf9400699,), replay=True),
 }
 
 # 按字改：(地址, 原指令, 新指令)
@@ -96,6 +103,9 @@ DEFINES = {
     "SPAWN_PORT": "-0xd0",         # 0xfffffff00761b3d8 ldur x2, [x29, #-0xd0]（已 copyin 的端口）
     "SPAWN_RESTORE": "ldr w27, [sp, #0x74]; mov x28, x24; ldr x23, [sp, #0x60]",   # 同 default 0xfffffff00761b628 起
     "SPAWN_RET": "w19",            # 0xfffffff007619d8c cbz w19 判错；J71 是 w19（T7001 是 w26）
+    "NVRAM_PERM_J71": "1",          # hooks.S 选择 x22/x20/x25 的 J71 查表出口跳板
+    "PROC_TASK_FN": "proc_task_kernel",  # audit_session.c：J71 通过 _proc_task(proc) 获取 task_t
+    "PORT_KOBJECT": "0x48",         # J71 ipc_port 的 ip_kobject：多处内核访问器均以 [port,#0x48] 读写
 }
 
 # 宿主内部函数/数据。导出的也列在这里以便 FINGERPRINTS 核对。
@@ -103,6 +113,7 @@ SYMBOLS = {
     "enodev": 0xfffffff00766976c,          # 导出符号 _enodev：mov w0, #ENODEV(19); ret
     "enodev_strat": 0xfffffff007669774,    # 导出符号 _enodev_strat：ret
     "ipc_kobject_register_startup": 0xfffffff0078a8a84,   # 同 SITES kobj
+    "proc_task_kernel": 0xfffffff00762fee8,       # _proc_task：proc + proc_struct_size，P_LHASTASK 置位才返回
     # IONVRAM gVariablePermissions：每项 0x18 字节 {name, perm(+8), 0}，表头 0xfffffff00716e7d0（"aapl,pci"）
     "nvram_perm_kernel_only": 0xfffffff00716e998,   # {"com.apple.System.sep.art", KernelOnly=0x4}
     "nvram_perm_default": 0xfffffff00716ea88,       # 表尾 {NULL, FullAccess=0x40}
@@ -140,6 +151,14 @@ FINGERPRINTS = {
     0xfffffff0078a8aa4: 0x350000c9,        # cbnz w9, panic
     0xfffffff0078a8ad4: 0x90ffbcc0,        # adrp x0, "trying to register kobject(%d) twice"
     0xfffffff0078a8ad8: 0x910e5000,        # add x0, x0, #0x394
+    # _proc_task（PROC_TASK_FN）：proc + proc_struct_size；P_LHASTASK(bit1) 未置位返回 NULL
+    0xfffffff00762fee8: 0xd0001528,        # adrp x8, proc_struct_size@PAGE
+    0xfffffff00762feec: 0xf9414108,        # ldr x8, [x8, #0x280]
+    0xfffffff00762fef0: 0x8b000108,        # add x8, x8, x0
+    0xfffffff00762fef4: 0x39516009,        # ldrb w9, [x0, #0x458]
+    0xfffffff00762fef8: 0x721f013f,        # tst w9, #2
+    0xfffffff00762fefc: 0x9a8803e0,        # csel x0, xzr, x8, eq
+    0xfffffff00762ff00: 0xd65f03c0,        # ret
     # NVRAM 权限表（数据字）
     0xfffffff00716e998: 0x07097bad,        # name 低 32 位 -> "com.apple.System.sep.art"
     0xfffffff00716e99c: 0xfffffff0,
@@ -148,8 +167,21 @@ FINGERPRINTS = {
     0xfffffff00716ea8c: 0x00000000,
     0xfffffff00716ea90: 0x00000040,        # FullAccess
     # 查表循环（verifyPermission，函数 0xfffffff007815f34）：用于确认表头与步长
+    0xfffffff00716e7d0: 0x07097a53,        # gVariablePermissions 表头 name ptr（aapl,pci）
+    0xfffffff00716e7d4: 0xfffffff0,
+    0xfffffff00716e7d8: 0x00000002,
+    0xfffffff007815f98: 0xb0ffcad4,        # adrp x20, gVariablePermissions@PAGE（循环初始表头）
+    0xfffffff007815f9c: 0x9115a294,        # add x20, x20, #0x568
+    0xfffffff007815fb0: 0xaa1603e1,        # mov x1, x22（变量名）
+    0xfffffff007815fb4: 0x97ebd77c,        # bl strcmp
+    0xfffffff007815fbc: 0xf85f0281,        # ldur x1, [x20, #-0x10]
+    0xfffffff007815fc8: 0x97ebd76b,        # bl memcmp
+    0xfffffff007815fdc: 0xf9400294,        # ldr x20, [x20, #0x0]（匹配链）
     0xfffffff007816028: 0x90ffcad4,        # adrp x20, gVariablePermissions@PAGE
     0xfffffff00781602c: 0x911f4294,        # add x20, x20, #0x7d0
+    0xfffffff007816038: 0xaa1603e1,        # mov x1, x22（默认表查找）
+    0xfffffff00781603c: 0x97ebd75a,        # bl strcmp
+    0xfffffff007816040: 0x34000060,        # cbz w0, common exit
     0xfffffff007816044: 0xf8418e80,        # ldr x0, [x20, #24]!
     0xfffffff007816048: 0xb5ffff80,        # cbnz x0, 循环
     0xfffffff00781604c: 0xf9400699,        # ldr x25, [x20, #8]               perm
@@ -185,6 +217,16 @@ FINGERPRINTS = {
     0xfffffff0076164f4: 0x794c2a88,        # ldrh w8, [x20, #0x614]         （SITES shmexec）
     0xfffffff0076164f8: 0x121f3908,        # and w8, w8, #0xfffe
     0xfffffff0076164fc: 0x790c2a88,        # strh w8, [x20, #0x614]
+    # AGXG9P/RAGXSharedUserClient::externalMethod（__TEXT_EXEC 0x5fec000..0x605285c）
+    0xfffffff00602d3f8: 0x71003c3f,        # cmp w1, #0xf
+    0xfffffff00602d3fc: 0x540000a8,        # b.hi 0x602d410（selector >= 0x10 共用出口）
+    0xfffffff00602d400: 0x12003c48,        # and w8, w2, #0xffff
+    0xfffffff00602d404: 0xf9415809,        # ldr x9, [x0, #0x2b0]
+    0xfffffff00602d408: 0x8b214929,        # add x9, x9, w1, uxtw #2
+    0xfffffff00602d40c: 0xb900cd28,        # str w8, [x9, #0xcc]
+    0xfffffff00602d410: 0x7100403f,        # cmp w1, #0x10（SITES iogpu_shared）
+    0xfffffff00602d414: 0x1a9f27e0,        # cset w0, lo
+    0xfffffff00602d418: 0xd65f03c0,        # ret
     # reap_child_locked（reap 挂钩点 0xfffffff007623c70，原指令 mov x0, x20）
     0xfffffff0076236fc: 0xd10203ff,        # sub sp, sp, #0x80              函数入口
     0xfffffff00762371c: 0xaa0203f3,        # mov x19, x2                    flags
@@ -477,24 +519,21 @@ PENDING = {
                   "nm 仅有通用 `IOUserClient::getTargetAndMethodForIndex`（0xfffffff007825564/0x7829d64）和 RootDomainUserClient 版本。"
                   "AGXG9P __TEXT_EXEC（0xfffffff005fec000..0xfffffff00605285c）内 T7001 原字 `0xa9bd57f6` 有 144 个命中，"
                   "未能从字符串、调用关系或参数使用唯一归属 AGXDevice，地址与寄存器契约缺失，保持 PENDING。"),
-    "iogpu_shared": "AGXSharedUserClient::externalMethod 未定位",
     "iogpu_queue": "AGXCommandQueue::externalMethod 未定位",
     "clcd_swap": ("J71 kernelcache.macho 确有字符串 `CLCDTransaction size mismatch.  Returning error 0x%X.` "
                    "（IOMobileFramebufferUserClient.cpp），但无法归属到唯一大小检查入口：IOMFB kext 内 `sub sp, sp, #0x40` "
                    "有 129 个命中；候选 0xfffffff005cbf77c 仅处理 w0 枚举并调用 0xfffffff005cbdea4/0x5cbe05c，"
                    "不是 transaction 检查；相关日志分支 0xfffffff005cc0a94 属于另一个 `sub sp, sp, #0x80` 的枚举/switch 辅助函数。"
                    "IOMFB 文本未找到 `cmp #0x320` 或 `cmp #0x318`，因此尚不能确认 J71 的 CLCDTransaction 大小、地址、原指令或寄存器契约，保持 PENDING。"),
-    "nvram_perm": ("J71 无 T7001 式 adrp/add x8=&默认项：查表是循环 x20=表头 -> strcmp(name, x22) -> ldr x0,[x20,#24]! / cbnz，"
-                   "落到 NULL 即默认项，出口 0xfffffff00781604c ldr x25,[x20,#8]。变量名在 x22、输出在 x20，"
-                   "与共用 hooks.S hk_nvram_perm（x21 入、x8 出、2 字非重放）不兼容；需要为 T8010 改跳板（候选挂 0xfffffff00781604c，重放 ldr）——需你决定"),
     "sugid_uid": ("J71 kernelcache.macho 无 `exec_handle_sugid`、`handle_mac_transition`、`leave_sugid_clear` 字符串或符号；"
                    "已知 `exec_mach_imgact`（0xfffffff007615b28）CFG 片段 0x7615b28..0x76164f4 内，"
                    "T7001 契约原字 `0x52800017`（mov w23,#0）与 `0x52800037` 均为 0 命中。全内核虽有 858 处 "
                    "`0x52800017`，但没有可归属 exec_handle_sugid/handle_mac_transition 的唯一调用关系、字符串或寄存器契约，保持 PENDING。"),
     "sugid_gid": "同上",
     "sugid_mac": "同上",
-    # DEFINES（SPAWN_* 已确认）
-    "DEFINES": "xnu-10063 结构偏移（含 audit_session.c 写死的 CRED_*/PROC_TASK/TASK_ITK_SPACE/PORT_KOBJECT）与 SUGID_PROC/SUGID_VATTR 等未确认",
+    # DEFINES：已确认的 CRED_SIZE/CRED_AUDIT/TASK_ITK_SPACE/PROC_TASK/PORT_KOBJECT 不再作为聚合 PENDING；仅保留未确认的 sugid 宏
+    "SUGID_PROC": "DEFINES 子项：T7001 为 x19；J71 的 exec_mach_imgact/sugid 入口尚未唯一确认 proc 所在寄存器，保持 PENDING",
+    "SUGID_VATTR": "DEFINES 子项：T7001 为 x20,#0x30（imgp->ip_origvattr）；J71 尚未唯一确认 vattr 读取入口、寄存器和偏移，保持 PENDING",
     # SYMBOLS（16 未导出）
     "audit_default_se": "未导出，iOS 17 是否仍有该全局未确认",
     "ipc_kobject_make_send_lazy_alloc_port": ("J71 无该符号/字符串；ipc_kobject 邻近候选 `0xfffffff0071eea1c`（sub sp,#0x80，"
