@@ -39,11 +39,33 @@ python3 tools/inspect_j71_ipsw.py \
   `Firmware/078-70950-018.dmg.trustcache` 条目，约 344 KB；
   构建会优先读 cache 里的这份，不必保留完整 14 GB IPSW）
 
-TODO：J71 的 iBSS/iBEC 解密派生输入（`ipsw/cache/derived/`）目前是在 Ethan 的
-Mac 上用他的设备 IM4M 生成的；朋友的设备 ECID 不同，IM4M 不通用。
-首次在朋友设备上跑之前，需要按仓库 `extract-im4m` 流程在该设备上重提 IM4M，
-具体命令以 `python3 refract.py --help` 与 `tools/j71_readonly_guide.sh` 为准，
-此处不写未经验证的命令。
+### IM4M 换机重提（朋友设备必做）
+
+启动包里每个 img4 都内嵌 IM4M，它绑定提取它的那台设备的 ECID。
+Ethan Mac 上现有产物内嵌的是他那台测试机的 IM4M，**不能直接发到朋友的
+iPad 上**；朋友必须在自己设备上重提并重新 build。仓库已有现成脚本，
+只读提取、不写分区：
+
+前置：17.7.11 IPSW 放在 `ipsw/iPad_64bit_TouchID_ASTC_17.7.11_21H461_Restore.ipsw`
+（生成 SSH ramdisk 需要），`.venv` 已建，设备手动进 DFU（见第 4 节）。
+
+```sh
+tools/extract_j71_im4m.sh            # 交互确认后提取；--yes 跳过确认
+# 或提取后顺带本地构建：
+tools/extract_j71_im4m.sh --build
+```
+
+脚本内部实际执行 `.venv/bin/python refract.py --device j71 extract-im4m`
+（经 SSH ramdisk 只读 LLB 位置的 ticket），并做设备型号/CPID 校验
+（j71bap / iPad7,5 / 0x8010，不符拒绝）。成功后 IM4M 落在
+`state/j71/IM4M.bin`（或分代目录 `state/j71/<ECID>/.../IM4M.bin`），
+脚本会打印大小与 SHA-256，日志在 `work/j71-extract-im4m-*.log`。
+之后重新跑第 3 节 build，产物即绑定本机。
+
+注意：脚本依赖仓库内 `tools/SSHRD_Script/Darwin/{gaster,irecovery,sshpass}`、
+`tools/img4lib/img4` 与预编译 `tools/refract-llb`，均已在仓库中；
+缺任一项脚本会直接报错停下。IM4M 是设备票据，**不要把 IM4M.bin
+回传或公开分享**，回传日志前删掉 ECID 行。
 
 ## 3. 构建启动包
 
@@ -71,8 +93,10 @@ Mac 上用他的设备 IM4M 生成的；朋友的设备 ECID 不同，IM4M 不�
 注意：`boot` 只发送启动链；系统卷/Data 卷的安装（`install` 阶段，需要 root）
 是否已在该设备上做过，决定内核起来后能不能挂载 rootfs。首次测试若只想看
 framebuffer 内核日志，`boot` 即可；要进系统需先完成 `install`，该流程尚未在
-J71 实机验证，TODO：由 Ethan 确认分区方案（未加密 Data + 软件 SecureToken）
-后再执行，不要自行尝试。
+J71 实机验证。分区方案选项与风险见 `docs/j71-install-options.md`，
+**由 Ethan 拍板后再执行，不要自行尝试**。特别注意：当前 macos12 系统定义
+（`systems/macos12.py`）的 `data_protection_modes` 只有 `encrypted`，
+与项目既定的「未加密 Data + 软件 SecureToken」路线不一致，拍板前需先解决。
 
 ## 5. 收集日志（最重要的产出）
 
@@ -89,6 +113,42 @@ J71 实机验证，TODO：由 Ethan 确认分区方案（未加密 Data + 软件
 
 回传方式：把日志文件与照片打包发给 Ethan，并注明：设备型号、iPadOS 版本、
 用的 commit hash（`git rev-parse HEAD`）、在哪一步停住、屏幕最后画面。
+
+
+## 构建输入 cache 清单（朋友自备）
+
+仓库不含 Apple 固件。构建需要的自备输入：
+
+| 输入 | 位置 | 大小（参考） | 来源 |
+| --- | --- | --- | --- |
+| iPadOS 17.7.11 IPSW | `ipsw/iPad_64bit_TouchID_ASTC_17.7.11_21H461_Restore.ipsw` | 数 GB | Apple 官方固件自行下载；extract-im4m 生成 ramdisk 需要 |
+| macOS 系统 DMG | `ipsw/cache/078-70950-018.dmg` | 约 12.5 GB（11.65 GiB） | 从 UniversalMac_12.6_21G115_Restore.ipsw 提取 |
+| macOS trustcache | `ipsw/cache/078-70950-018.dmg.trustcache` | 约 340 KB | 同 IPSW 的 `Firmware/` 条目 |
+| 本机 IM4M | `state/j71/IM4M.bin` | 约 6.8 KB | 上面 extract 流程在本机提取，不可借用 |
+
+`ipsw/cache/derived/`（约 104 MB）是构建自动派生的中间输入，朋友机器上
+首次 build/init 会自行生成，不需要从 Ethan 处拷贝；拷贝反而可能带入
+他那台设备的绑定信息。
+
+## 预检清单（动手前逐项确认）
+
+- [ ] 设备是 iPad 6 Wi-Fi（A1893 / iPad7,5 / J71bAP），不是 iPad 7（J171）
+- [ ] 系统版本 iPadOS 17.7.11（21H461）
+- [ ] 已完整备份（Finder/iCloud），知道怎么恢复固件
+- [ ] 不是主力设备；能接受 panic/黑屏/需恢复
+- [ ] `inspect_j71_ipsw.py` 预检 `firmware_preflight: passed`
+- [ ] IM4M 已在本机重提，build 产物是本机绑定
+- [ ] 线材可靠，Mac 电量/供电充足，构建与发送期间不休眠
+
+## 失败回滚
+
+- DFU 发送失败/黑屏：长按 Power + Home 约 10 秒到 Apple logo 出现，
+  设备回原系统；`boot` 本身不写 NAND，重启即回滚。
+- 设备停在 DFU/恢复模式：Finder 或 Apple Configurator 识别后选「更新」
+  优先（保留数据），不行再「恢复」（清数据，靠备份还原）。
+- 若已执行过 install 写盘：原机系统可能已被覆盖，只能靠 IPSW 恢复 +
+  备份还原；这正是 install 方案需 Ethan 先拍板的原因。
+- 任何一步报错先停下保存完整终端输出，不要反复重试写盘类命令。
 
 ## 安全提醒
 
