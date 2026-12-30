@@ -5,6 +5,7 @@
  * 宿主回移的 proc_update_label 是 (p, setugid, block)，block 返回派生出的凭据。
  * mount 强制 MNT_NOSUID（SECURE_KERNEL && !CONFIG_MNT_SUID）由构建脚本按字改掉。
  */
+#ifndef NO_SUGID_HOOKS
 typedef unsigned short uint16_t;
 typedef unsigned int uint32_t;
 typedef struct proc *proc_t;
@@ -57,3 +58,4 @@ void refract_exec_setuid(proc_t p, const char *va)
 		update(p, setgid_invoke, *(const uint32_t *)(va + VA_GID));
 	}
 }
+#endif  /* NO_SUGID_HOOKS */

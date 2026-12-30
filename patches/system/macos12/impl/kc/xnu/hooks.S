@@ -5,6 +5,7 @@
 .text
 .p2align 2
 
+#ifndef NO_CRED_HOOKS
 // 模型的 as_aia_p 为空时换成默认会话、mask 清零（原版无条件写 audit_default_se）。
 // personas_bootstrap 的模型是 bzero 出来的（CONFIG_AUDIT 才补默认会话），照抄会让 persona 凭据带 NULL，
 // launchd 以 persona spawn 时 set_security_token 读 as_aia_p->ai_auid 空指针 panic。
@@ -49,13 +50,16 @@ _hk_cred_dup2:
 .globl _hk_cred_dup2_back
 _hk_cred_dup2_back:
     nop
+#endif  // NO_CRED_HOOKS
 
 // kauth_cred_free(cred, remove) 入口：AUDIT_SESSION_UNREF
 .globl _hk_cred_free
 _hk_cred_free:
     stp x0, x1, [sp, #-0x20]!
     str x30, [sp, #0x10]
+#ifndef NO_CRED_HOOKS
     bl refract_audit_cred_unref
+#endif
     ldr x30, [sp, #0x10]
     ldp x0, x1, [sp], #0x20
 .globl _hk_cred_free_orig
@@ -136,6 +140,7 @@ _hk_spawn_next:
 _hk_spawn_done:
     nop                                 // b 收尾（错误码在 SPAWN_RET）
 
+#ifndef NO_SUGID_HOOKS
 // exec_handle_sugid 的 handle_mac_transition 三条入口（各是一条 mov w23, #leave_sugid_clear）：
 // 先按 VSUID/VSGID 换 euid/egid（CONFIG_SETUID 段），再回到原处；w0 是 mac_transition，要保住
 .macro SUGID name
@@ -157,6 +162,7 @@ _hk_\name\()_back:
 SUGID sugid_uid
 SUGID sugid_gid
 SUGID sugid_mac
+#endif  // NO_SUGID_HOOKS
 
 // proc_exit：workq_exit/throttle_lowpri_io 之后（xnu 在这里依次 shmexit、semexit）
 .globl _hk_semexit
@@ -215,13 +221,23 @@ _hk_\name\()_back:
 .endm
 
 IOGPU iogpu_newuc, refract_iogpu_newuc, w3      // IOGraphicsAccelerator2::newUserClient：w3 = 类型
+#ifdef IOGPU_FAMILY_V2
+IOGPU iogpu_dev, refract_iogpu_dev, w1          // AGXDeviceUserClient::externalMethod：w1 = 选择子（J71 挂入口、特判前翻译）
+#else
 IOGPU iogpu_dev, refract_iogpu_dev, w2          // AGXDevice::getTargetAndMethodForIndex：w2 = 序号
+#endif
 IOGPU iogpu_shared, refract_iogpu_shared, w1    // AGXSharedUserClient::externalMethod：w1 = 选择子
 IOGPU iogpu_queue, refract_iogpu_queue, w1      // AGXCommandQueue::externalMethod：w1 = 选择子
 
-// IOMFB（legacy，CLCDTransaction）swap 提交入口：x0 = this，x1 = 记录，w2 = 大小（iOS 15 只收 0x318）。
-// macOS 12 的记录 0x320：在 +0x2ea 插了 1 字节（其后字节字段整体后移 1），末尾追加 8 字节 double。
-// 把 [0x2eb, 0x319) 前移 1 字节、大小改 0x318，丢掉两处新增。函数入口 x30 还活着：只用 x9-x11，不调用。
+// IOMFB（legacy，CLCDTransaction）swap 提交入口：x0 = this，x1 = 记录，w2 = 大小。
+#ifdef CLCD_SWAP_V2
+// iOS 17.7 只收 0x508：macOS 0x320 记录无法原地扩张，交 C 转换后直调 provider 并跳过原函数
+// （字段映射与哨兵默认见 iogpu_compat.c refract_clcd_swap）；非 0x320 原样进原函数。
+IOGPU clcd_swap, refract_clcd_swap, w2
+#else
+// iOS 15 只收 0x318。macOS 12 的记录 0x320：在 +0x2ea 插了 1 字节（其后字节字段整体后移 1），
+// 末尾追加 8 字节 double。把 [0x2eb, 0x319) 前移 1 字节、大小改 0x318，丢掉两处新增。
+// 函数入口 x30 还活着：只用 x9-x11，不调用。
 .globl _hk_clcd_swap
 _hk_clcd_swap:
     cmp w2, #0x320
@@ -240,6 +256,7 @@ _hk_clcd_swap_orig:
 .globl _hk_clcd_swap_back
 _hk_clcd_swap_back:
     nop
+#endif
 
 // AppleMobileADBE0::getBlock(this, ?, block, sub, in, nIn, out, outSize) 入口：iOS 只认块 0x13。
 // macOS IOMobileFramebufferGetDigitalOutMode 取块 0x3f（0x28 字节，+4 color ID、+8 timing ID），

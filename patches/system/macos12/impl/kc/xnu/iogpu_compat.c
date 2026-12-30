@@ -100,6 +100,32 @@ _Static_assert(__builtin_offsetof(struct IOExternalMethodArguments, structureOut
 
 /* macOS IOAccelDevice2::sDeviceMethods -> iOS IOExternalMethod[8]（3 get_surface_info、4 set_stereo 没有） */
 static const uint8_t device_map[] = { 0, 1, 2, NONE, NONE, 3, 4, 5, 6, 7 };
+#ifdef IOGPU_FAMILY_V2
+/* J71（iPadOS 17.7）：AGXDeviceUserClient 父类 IOGPUDeviceUserClient，挂 AGX externalMethod 入口
+ * 0xfffffff00600cf54（0x107/0x108 特判之前）翻译 w1。AGX 16 项私有方法三代序号对齐、仅基址不同：
+ * macOS 12.6 0x29..0x33（kAGXDeviceMethods[11]）、J171 0x25..0x2f、J71 0x100..0x10f。
+ * 逐项：0 getDeviceConfig/1 getDeviceInfo/2 getDriverInfo/3,4,6 废弃 stub/
+ * 5 performanceCounterSamplerControl/7 s_set_qos_notification_port/8 s_set_command_queue_config/
+ * 9 consistentPerfStateControl/10 getDeviceUserVARange/11,12,15 J71 新增 stub/
+ * 13 performanceStateAssertion/14 空槽。
+ * 下表 macOS IOGPUDeviceUserClient selector -> J71 selector（J171 map 最后两项修正：
+ * iOS 17.7 在 ios0x23 插入新方法，mac 0x27/0x28 跳到 ios0x24/0x25）。
+ * 后续必做（本轮仅翻译 selector，未做 args 翻译）：5 处签名演进
+ * （create_notificationqueue scalIn 0->2、create_mtlevent scalOut2->scalIn1+structOut0x18、
+ * set_resources_purgeable 在 J71 为 stub Unsupported、submit_command_buffers scalIn1->4、
+ * set_cq_priority scalOut0->1）；AGX idx0/1 structOut 变大（0x68->0x80、0x70->0x88）；
+ * restricted 标志 client+0x103 在 mac 用户态 client 上的实际取值确认。 */
+static const uint8_t iogpu_v3_device_map[0x29] = {
+	0x00, 0x01, 0x02, NONE,          /* 3 get_surface_info iOS 无 */
+	0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c,
+	NONE,                            /* 0x0e mac 空项 */
+	0x0d, 0x0e, 0x0f, 0x10, 0x11,
+	NONE, NONE,                      /* 0x14/0x15 mac 空项 */
+	0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b,
+	0x1c, 0x1d, 0x1e, 0x1f, 0x20, 0x21, 0x22,
+	0x24, 0x25,                      /* 跳过 J71 新插入的 ios0x23 */
+};
+#endif
 /* macOS IOAccelSharedUserClient2::sSharedMethods -> iOS IOExternalMethod[15]
  * （5 get_surface_info、6 get_resource_info、0x10 disconnect_peer、0x12 get_resource_offset 没有；0xa/0xb 本文件实现） */
 static const uint8_t shared_map[] = { 0, 1, 2, 3, 4, NONE, NONE, 5, 6, 7, NONE, NONE, 8, 9, 0xa, 0xb, NONE, 0xc, NONE, 0xd, 0xe };
@@ -243,6 +269,17 @@ uint64_t refract_iogpu_newuc(void *accel, void *task, void *security, uint32_t t
 	(void)accel;
 	(void)task;
 	(void)security;
+#ifdef IOGPU_NEWUC_V2
+	{
+		uint32_t lo = type & 0xffffu, hi = type & 0xffff0000u;
+		if (lo == 5u) {
+			return PASS(hi | 1u);
+		}
+		if (lo == 1u || lo == 0x21u) {
+			return PASS(type);
+		}
+	}
+#else
 	if (type == 5) {
 		return PASS(1);
 	}
@@ -252,12 +289,47 @@ uint64_t refract_iogpu_newuc(void *accel, void *task, void *security, uint32_t t
 	if (type == 8) {
 		return PASS(4);
 	}
+#endif
 	if (handler != 0) {
 		*handler = 0;
 	}
 	return RET(kIOReturnUnsupported);
 }
 
+#ifdef IOGPU_FAMILY_V2
+/* AGXDeviceUserClient::externalMethod(this, selector, args, dispatch, target, reference)：
+ * 入口挂钩、0x107/0x108 dispatch 特判之前翻译 selector（w1），args->selector 同步。 */
+uint64_t refract_iogpu_dev(void *client, uint32_t selector, struct IOExternalMethodArguments *args)
+{
+	uint32_t sel;
+	(void)client;
+	if (selector >= IOS_SEL) {
+		sel = selector - IOS_SEL;       /* 调用方已是 iOS 编号 */
+	} else if (selector >= 0x100u && selector <= 0x10fu) {
+		sel = selector;                 /* 17.7 AGXMetal 已是 J71 编号，直通 */
+	} else if (selector >= 0x25u && selector <= 0x2fu && args != 0 &&
+	           args->scalarInputCount == 0 && args->structureOutputSize != 0) {
+		sel = 0x100u + (selector - 0x25u);  /* iPadOS 15.7 AGXMetal 的 AGX 私有段搬基址（args 判别防误伤 IOGPU 标量方法） */
+	} else if (selector < sizeof(iogpu_v3_device_map)) {
+		if (iogpu_v3_device_map[selector] == NONE) {
+			return RET(kIOReturnUnsupported);
+		}
+		sel = iogpu_v3_device_map[selector];
+	} else if (selector >= 0x29u && selector <= 0x31u) {
+		sel = selector;                 /* 不确定项：先按 J71 IOGPU 新方法直通，待实机日志验证（见 progress） */
+	} else if (selector == 0x32u) {
+		sel = 0x109u;                   /* mac AGX idx9 consistentPerfStateControl */
+	} else if (selector == 0x33u) {
+		sel = 0x10au;                   /* mac AGX idx10 getDeviceUserVARange */
+	} else {
+		return RET(kIOReturnUnsupported);
+	}
+	if (args != 0) {
+		args->selector = sel;
+	}
+	return PASS(sel);
+}
+#else
 /* AGXDevice::getTargetAndMethodForIndex(this, IOService **target, UInt32 index)：返回 NULL = 不支持 */
 uint64_t refract_iogpu_dev(void *client, void **target, uint32_t index)
 {
@@ -271,6 +343,7 @@ uint64_t refract_iogpu_dev(void *client, void **target, uint32_t index)
 	}
 	return RET(0);
 }
+#endif
 
 /* AGXSharedUserClient::externalMethod(this, selector, args, dispatch, target, reference) */
 uint64_t refract_iogpu_shared(void *client, uint32_t selector, struct IOExternalMethodArguments *args)
@@ -306,3 +379,62 @@ uint64_t refract_iogpu_queue(void *client, uint32_t selector, struct IOExternalM
 	args->selector = sel;
 	return PASS(sel);
 }
+
+#ifdef CLCD_SWAP_V2
+/*
+ * IOMFB swap 记录 macOS 0x320 -> iOS 17.7 0x508 转换（J71 clcd_swap）。
+ * 两边 swap_submit 反汇编逐字段对照（mac 0x9b535b4 / J71 0x5cd1224，均为未优化代码）：
+ *   [0x00,0x40)   同偏移（0x00/0x10/0x18/0x20/0x28/0x30/0x38 均为 x64 字段）
+ *   [0x50,0x260)  -> [0x98,0x2a8)  (+0x48)：swapId 0x50->0x98、surfaceId[4] 0x54->0x9c、
+ *                 qword[4] 0x64->0xac、u32[4] 0xa4->0xec、float[4] 0xb4->0xfc、qword[4] 0xc4->0x10c、
+ *                 0x104..0x140 标量组 -> 0x14c..0x188、count[4] 0x140->0x188、
+ *                 矩阵[4][4]qword 0x150->0x198、qword 0x250->0x298
+ *   [0x260,0x2e6) -> [0x2cc,0x352) (+0x6c)：字节 0x260->0x2cc、21 字节项数组[5] 0x261->0x2cd、
+ *                 字节组 0x2ca..0x2e5 -> 0x336..0x351
+ * 插入区 [0x40,0x98) 的后段、[0x2a8,0x2cc) 与尾部 [0x352,0x508) 在 swap_submit 中不读
+ * （尾部仅 0x503 起 4 字节标志数组被读，&1），按内核自身默认模板填充：
+ * 全 0xaa，-1 区为模板实测的 0x35c+40 / 0x3db+8 / 0x3fb+4 / 0x403+4
+ * （J71 模板 0x5456d0c，DisplayPipe 构造默认记录时整表拷贝；mac 模板同为 0xaa/-1 哨兵）。
+ * mac 独有的 +0x2ea 插入字节与末尾 double 不带入。
+ * 转换后直调 provider（this+0xd8）vtable[0x590] swap_submit(provider, 记录, this, 0)，
+ * 与原包装函数成功路径一致，返回值 bit32 置位跳过原函数；非 0x320 原样放行。
+ */
+uint64_t refract_clcd_swap(void *client, const uint8_t *rec, uint32_t size)
+{
+	if (size != 0x320 || rec == 0) {
+		return PASS(size);
+	}
+	{
+		uint8_t buf[0x508];
+		void *provider;
+		uint32_t (*swap_submit)(void *, void *, void *, void *);
+		uint32_t i;
+		for (i = 0; i < sizeof(buf); i++) {
+			buf[i] = 0xaa;
+		}
+		for (i = 0; i < 40; i++) {
+			buf[0x35c + i] = 0xff;
+		}
+		for (i = 0; i < 8; i++) {
+			buf[0x3db + i] = 0xff;
+		}
+		for (i = 0; i < 4; i++) {
+			buf[0x3fb + i] = 0xff;
+			buf[0x403 + i] = 0xff;
+		}
+		for (i = 0; i < 0x50; i++) {
+			buf[i] = rec[i];
+		}
+		for (i = 0; i < 0x260 - 0x50; i++) {
+			buf[0x98 + i] = rec[0x50 + i];
+		}
+		for (i = 0; i < 0x2e6 - 0x260; i++) {
+			buf[0x2cc + i] = rec[0x260 + i];
+		}
+		provider = *(void **)((uint8_t *)client + 0xd8);
+		swap_submit = *(uint32_t (**)(void *, void *, void *, void *))
+		    (*(uint8_t **)provider + 0x590);
+		return RET(swap_submit(provider, buf, client, 0));
+	}
+}
+#endif

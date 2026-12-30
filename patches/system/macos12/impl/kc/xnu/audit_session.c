@@ -140,7 +140,9 @@ _Static_assert(sizeof(auditinfo_addr_t) == 0x30, "auditinfo_addr");
 _Static_assert(sizeof(struct au_session) == 0x10, "au_session");
 
 /* ---- 宿主内核接口（地址由链接符号表给出） ---- */
+#ifndef AUDIT_DEFAULT_NULL
 extern char audit_default_se[];
+#endif
 extern void *memcpy(void *, const void *, size_t);
 extern void *memset(void *, int, size_t);
 extern int memcmp(const void *, const void *, size_t);
@@ -185,7 +187,11 @@ extern kern_return_t ipc_object_copyin(ipc_space_t, mach_port_name_t, int, ipc_p
 extern kern_return_t ipc_object_copyout(ipc_space_t, ipc_port_t, int, uint32_t, void *, void *, mach_port_name_t *);
 extern void ipc_port_release_send(ipc_port_t);
 extern bool ipc_kobject_make_send_lazy_alloc_port(ipc_port_t *, void *, int, int);
+#ifdef IPC_PORT_LOCK_TYPE
+extern void ipc_port_lock(ipc_port_t, int);
+#else
 extern void ipc_port_lock(ipc_port_t);
+#endif
 extern void ipc_kobject_dealloc_port_and_unlock(ipc_port_t, uint32_t, int);
 extern void ipc_kobject_register_startup(void *);
 
@@ -220,7 +226,11 @@ typedef struct au_sentry {
 _Static_assert(__builtin_offsetof(au_sentry_t, se_refcnt) == 0x30, "sentry");
 
 #define AU_SENTRY_PTR(aia_p) ((au_sentry_t *)(aia_p))
+#ifdef AUDIT_DEFAULT_NULL
+#define audit_default_aia_p ((auditinfo_addr_t *)0)
+#else
 #define audit_default_aia_p ((auditinfo_addr_t *)audit_default_se)
+#endif
 #define IS_VALID_SESSION(a) ((a) != NULL && (a) != audit_default_aia_p)
 #define HASH_TABLE_SIZE 97
 #define HASH_ASID(asid) (audit_session_hash(asid) % HASH_TABLE_SIZE)
@@ -349,7 +359,11 @@ static void *ipc_kobject_get_stable(ipc_port_t port, uint32_t type)
 
 static void ipc_kobject_dealloc_port(ipc_port_t port, uint32_t mscount, int type)
 {
+#ifdef IPC_PORT_LOCK_TYPE
+	ipc_port_lock(port, IPC_PORT_LOCK_TYPE);
+#else
 	ipc_port_lock(port);
+#endif
 	ipc_kobject_dealloc_port_and_unlock(port, mscount, type);
 }
 

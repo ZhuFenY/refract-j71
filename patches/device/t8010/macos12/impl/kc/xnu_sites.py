@@ -36,6 +36,16 @@ SITES = {
     # AGXG9P/RAGXSharedUserClient::externalMethod：J71 先处理 selector < 0x10 的旧字段，
     # 统一出口在 0x602d410 的 cmp w1,#0x10；与 T7001 契约相同，挂钩点重放该比较。
     "iogpu_shared": dict(site=0xfffffff00602d410, words=(0x7100403f,), replay=True),
+    # AGXAcceleratorG9P_A0 的 5 参数 newUserClient（vtable 0x6e1c868+0x468，+0x460 仍是通用
+    # IOService::newUserClient）：x0=this，x1=task，x2=security，w3=type，x4=handler。
+    # low16 type 只接受 1（AGXDeviceUserClient）或 0x21（全局 IOGPUDeviceUserClient 类），
+    # 其余返回 0xe00002be；类型检查原字 0x12003c68/0x7100851f/0x7100051f 已由 FINGERPRINTS 核对。
+    "iogpu_newuc": dict(site=0xfffffff005fe17d0, words=(0xa9bc5ff8,), replay=True),
+    # AGXDeviceUserClient::externalMethod 入口（vtable 0x6e18968+0x540）：x0=this，w1=selector，x2=args。
+    # 必须挂入口、0x107/0x108 dispatch 特判（cmp w1,#0x107 / cmp w1,#0x108）之前翻译 w1；
+    # AGX 16 项私有方法三代序号对齐仅基址不同（mac 0x29..0x33 / J171 0x25..0x2f / J71 0x100..0x10f），
+    # IOGPU selector 走 iogpu_v3_device_map。DEFINES 的 IOGPU_FAMILY_V2 切换 hooks.S/iogpu_compat.c 形态。
+    "iogpu_dev": dict(site=0xfffffff00600cf54, words=(0xb0007068,), replay=True),
     # reap_child_locked（0xfffffff0076236fc，kern_exit.c，含 "Bad link elm" @line 2809/2811）：
     # 入口 mov x19, x2（flags）、mov x20, x1（child）、mov x22, x0（parent）。
     # 与源码顺序一致：bl 0xfffffff007635d0c（proc_knote_drain 候选，遍历 child 0x5f0 的 knote 链）
@@ -66,6 +76,11 @@ SITES = {
     "adbe_setmode": dict(site=0xfffffff005d0de18, words=(0xa9bd57f6,), replay=True),
     # J71 verifyPermission common exit：x22=变量名、x20=表项；hk_nvram_perm 重放 ldr x25,[x20,#8]
     "nvram_perm": dict(site=0xfffffff00781604c, words=(0xf9400699,), replay=True),
+    # IOMobileFramebufferUserClient swap 提交包装入口：x0=this，x1=record，w2=size，只收 0x508
+    # （0x5cb9250 subs x8,x8,#0x508）；成功调 provider(this+0xd8) vtable[0x590]
+    # swap_submit(provider, record, this, 0)，mismatch 且 size>=0x9c 调 vtable[0x6c8](provider, record[0x98])。
+    # macOS 0x320 记录由 CLCD_SWAP_V2 的 refract_clcd_swap 转换后直调 provider（映射见 iogpu_compat.c）。
+    "clcd_swap": dict(site=0xfffffff005cb922c, words=(0xd10103ff,), replay=True),
 }
 
 # 按字改：(地址, 原指令, 新指令)
@@ -106,6 +121,13 @@ DEFINES = {
     "NVRAM_PERM_J71": "1",          # hooks.S 选择 x22/x20/x25 的 J71 查表出口跳板
     "PROC_TASK_FN": "proc_task_kernel",  # audit_session.c：J71 通过 _proc_task(proc) 获取 task_t
     "PORT_KOBJECT": "0x48",         # J71 ipc_port 的 ip_kobject：多处内核访问器均以 [port,#0x48] 读写
+    "IPC_PORT_LOCK_TYPE": "0",      # J71 ipc_object_lock(object,w1=type)：port 调用者传 w1=0；T7001 不定义此宏
+    "IOGPU_NEWUC_V2": "1",          # J71 newUserClient 只收 low16 type 1/0x21：5->1，其余保持；T7001 不定义
+    "IOGPU_FAMILY_V2": "1",         # J71 iogpu_dev 挂 AGX externalMethod 入口翻译 w1（V3 map）；T7001 不定义
+    "NO_CRED_HOOKS": "1",           # J71 无 T7001 式 cred_create/dup 挂钩点；守卫 hooks.S 的 cred 段/释放审计引用
+    "NO_SUGID_HOOKS": "1",          # J71 无 exec_handle_sugid/handle_mac_transition 挂钩点；守卫 hooks.S 与 setuid.c
+    "AUDIT_DEFAULT_NULL": "1",      # J71 无可引用的 audit_default_se；audit_session.c 以 NULL 代替默认会话
+    "CLCD_SWAP_V2": "1",            # J71 swap 记录 0x508：hooks.S/iogpu_compat.c 走 C 转换形态；T7001 不定义
 }
 
 # 宿主内部函数/数据。导出的也列在这里以便 FINGERPRINTS 核对。
@@ -129,6 +151,12 @@ SYMBOLS = {
     "kauth_cred_proc_update": 0xfffffff0075f9510,
     # set_security_token：x0=proc，x1=cred，构造并写入安全 token，返回 int/bool 状态
     "set_security_token": 0xfffffff007638900,
+    # ipc_object_lock：J71 xnu-10063 的 kobject/port 锁入口（x0=object，w1=对象类型选择，port 传 0）
+    "ipc_port_lock": 0xfffffff0071e9dc4,
+    # ipc_kobject_make_send_lazy_alloc_port：x0=port_store，x1=kobject，w2=type，w3=opts，返回 bool
+    "ipc_kobject_make_send_lazy_alloc_port": 0xfffffff00720d00c,
+    # ipc_kobject_dealloc_port_and_unlock：x0=port（已锁且 active），w1=mscount，w2=type，返回旧 kobject
+    "ipc_kobject_dealloc_port_and_unlock": 0xfffffff00720c510,
     # kauth_cred_setresgid（J71 xnu-10063 中对应 model_setresgid）：x0=cred，w1/w2/w3=rgid/egid/svgid，返回 bool changed
     "kauth_cred_setresgid": 0xfffffff0075f9c3c,
 }
@@ -227,6 +255,17 @@ FINGERPRINTS = {
     0xfffffff00602d410: 0x7100403f,        # cmp w1, #0x10（SITES iogpu_shared）
     0xfffffff00602d414: 0x1a9f27e0,        # cset w0, lo
     0xfffffff00602d418: 0xd65f03c0,        # ret
+    # AGXAcceleratorG9P_A0::newUserClient（SITES iogpu_newuc）
+    0xfffffff005fe17d0: 0xa9bc5ff8,        # stp x24, x23, [sp, #-0x40]!
+    0xfffffff005fe180c: 0x12003c68,        # and w8, w3, #0xffff（只取 low16 type）
+    0xfffffff005fe1810: 0x7100851f,        # cmp w8, #0x21
+    0xfffffff005fe1818: 0x7100051f,        # cmp w8, #1
+    # AGXDeviceUserClient::externalMethod（SITES iogpu_dev）：入口后特判 0x107/0x108 dispatch，其余尾调 IOGPU
+    0xfffffff00600cf54: 0xb0007068,        # adrp x8, ...（SITES iogpu_dev 入口）
+    0xfffffff00600cf5c: 0x71041c3f,        # cmp w1, #0x107（s_set_qos_notification_port 特判）
+    0xfffffff00600cf70: 0x7104203f,        # cmp w1, #0x108（s_set_command_queue_config 特判）
+    0xfffffff00600cf88: 0xd61f00c0,        # br x6（尾调选定的 externalMethod 实现）
+    0xfffffff00600cf8c: 0xf9000020,        # str x0, [x1]（getTargetAndMethodForIndex：*target=this）
     # reap_child_locked（reap 挂钩点 0xfffffff007623c70，原指令 mov x0, x20）
     0xfffffff0076236fc: 0xd10203ff,        # sub sp, sp, #0x80              函数入口
     0xfffffff00762371c: 0xaa0203f3,        # mov x19, x2                    flags
@@ -500,52 +539,69 @@ FINGERPRINTS = {
     0xfffffff0071eb1b0: 0x52800017,        # mov w23, #0（另一成功路径）
     0xfffffff0071eb274: 0xb9000277,        # str w23, [x19]（写回 name/output）
     0xfffffff0071eb288: 0x910143ff,        # add sp, sp, #0x50
+    # ipc_port_lock（J71 ipc_object_lock）：x0=object，w1=对象类型选择，port 调用传 0；返回时持 x0+0xc 锁
+    0xfffffff0071e9dc4: 0xa9bf7bfd,        # stp x29, x30, [sp, #-0x10]!
+    0xfffffff0071e9de0: 0x7100043f,        # cmp w1, #1
+    0xfffffff0071e9de8: 0x9100c10b,        # add x11, x8, #0x30
+    0xfffffff0071e9e5c: 0x91003100,        # add x0, x8, #0xc（锁字）
+    0xfffffff0071e9e70: 0x52a02009,        # mov w9, #0x1000000
+    # ipc_kobject_make_send_lazy_alloc_port：x0=port_store，x1=kobject，w2=type，w3=opts
+    0xfffffff00720d00c: 0xa9bc5ff8,        # stp x24, x23, [sp, #-0x40]!
+    0xfffffff00720d028: 0xf9400015,        # ldr x21, [x0]（原 port）
+    0xfffffff00720d03c: 0x32000462,        # orr w2, w3, #3
+    0xfffffff00720d048: 0x97ffff58,        # bl ipc_kobject_alloc_port
+    0xfffffff00720d050: 0xc85f7ef5,        # ldxr x21, [x23]
+    0xfffffff00720d058: 0xc808fef6,        # stlxr w8, x22, [x23]
+    0xfffffff00720d094: 0x97ff734c,        # bl ipc_port_lock (w1=0 回滚路径)
+    0xfffffff00720d0a4: 0x97fffd1b,        # bl ipc_kobject_dealloc_port_and_unlock
+    0xfffffff00720d0b4: 0x94000010,        # bl ipc_kobject_make_send_nsrequest
+    # ipc_kobject_dealloc_port_and_unlock：x0=port（已锁且 active），w1=mscount，w2=type
+    0xfffffff00720c510: 0xd10103ff,        # sub sp, sp, #0x40
+    0xfffffff00720c520: 0x7100d85f,        # cmp w2, #0x36
+    0xfffffff00720c538: 0x6b02011f,        # cmp w8, w2（类型校验）
+    0xfffffff00720c560: 0x8b08152a,        # add x10, x9, x8, lsl #5（ops 表项）
+    0xfffffff00720c578: 0xf9400d08,        # ldr x8, [x8, #0x18]（destroy 回调）
+    0xfffffff00720c588: 0xf9402413,        # ldr x19, [x0, #0x48]（返回旧 kobject）
+    0xfffffff00720c5b4: 0x97ff81d7,        # bl ipc_port_dealloc_special_and_unlock
+    # clcd_swap 包装入口（IOMobileFramebufferUserClient）：x0=this，x1=record，w2=size
+    0xfffffff005cb922c: 0xd10103ff,        # sub sp, sp, #0x40                （SITES clcd_swap）
+    0xfffffff005cb9250: 0xf1142108,        # subs x8, x8, #0x508             只收 0x508
+    0xfffffff005cb92d8: 0xf9406c40,        # ldr x0, [x2, #0xd8]             provider = this+0xd8
+    0xfffffff005cb92e4: 0xf942c908,        # ldr x8, [x8, #0x590]            swap_submit 槽
+    0xfffffff005cb92e8: 0xd2800003,        # mov x3, #0
 }
 
-# 待验证：名字 -> 缺少的证据
-PENDING = {
-    # SITES（15）
-    "cred_create": "iOS 17 kauth_cred_create 不再内联 alloc/写 audit_default_se（凭据走 zalloc_ro 区 7 + SMR 哈希），T7001 式挂钩点不存在；需改挂钩方案",
-    "cred_dup1": "同上：kauth_cred_update 内联 dup 的写 cr_audit 位置未定位，xnu-10063 结构不同",
-    "cred_dup2": "同上：kauth_cred_copy_real 未定位",
-    "iogpu_newuc": ("J71 kernelcache.macho 中 IOGraphicsAccelerator2/IOGraphicsAccelerator 字符串均为 0 命中；"
-                    "__PRELINK_INFO 仅确认 IOGPUFamily（0xfffffff0054e09c0, size 0x78a4）与 AGXG9P "
-                    "（0xfffffff0054e8280, size 0xd246，类 AGXAcceleratorG9P_A0/B0）。T7001 契约原字 "
-                    "0xd10543ff（sub sp, sp, #0x150）在这两个 J71 kext image 范围均为 0 命中；内核符号表仅有 "
-                    "IOService::newUserClient 通用重载（0xfffffff0077b7ce4/0x77b7f58/0x77cd3dc/0x77cd440），"
-                    "未能归属 IOGraphicsAccelerator2 的入口、原指令或寄存器契约，保持 PENDING。"),
-    "iogpu_dev": ("J71 kernelcache.macho 仅见 AGXG9P/IOGPU 类字符串（AGXDeviceUserClient、RAGXDeviceUserClient、"
-                  "NAGXAcceleratorG、AGXCommandQueue），没有 `AGXDevice::getTargetAndMethodForIndex` 签名或符号；"
-                  "nm 仅有通用 `IOUserClient::getTargetAndMethodForIndex`（0xfffffff007825564/0x7829d64）和 RootDomainUserClient 版本。"
-                  "AGXG9P __TEXT_EXEC（0xfffffff005fec000..0xfffffff00605285c）内 T7001 原字 `0xa9bd57f6` 有 144 个命中，"
-                  "未能从字符串、调用关系或参数使用唯一归属 AGXDevice，地址与寄存器契约缺失，保持 PENDING。"),
-    "iogpu_queue": "AGXCommandQueue::externalMethod 未定位",
-    "clcd_swap": ("J71 kernelcache.macho 确有字符串 `CLCDTransaction size mismatch.  Returning error 0x%X.` "
-                   "（IOMobileFramebufferUserClient.cpp），但无法归属到唯一大小检查入口：IOMFB kext 内 `sub sp, sp, #0x40` "
-                   "有 129 个命中；候选 0xfffffff005cbf77c 仅处理 w0 枚举并调用 0xfffffff005cbdea4/0x5cbe05c，"
-                   "不是 transaction 检查；相关日志分支 0xfffffff005cc0a94 属于另一个 `sub sp, sp, #0x80` 的枚举/switch 辅助函数。"
-                   "IOMFB 文本未找到 `cmp #0x320` 或 `cmp #0x318`，因此尚不能确认 J71 的 CLCDTransaction 大小、地址、原指令或寄存器契约，保持 PENDING。"),
-    "sugid_uid": ("J71 kernelcache.macho 无 `exec_handle_sugid`、`handle_mac_transition`、`leave_sugid_clear` 字符串或符号；"
-                   "已知 `exec_mach_imgact`（0xfffffff007615b28）CFG 片段 0x7615b28..0x76164f4 内，"
-                   "T7001 契约原字 `0x52800017`（mov w23,#0）与 `0x52800037` 均为 0 命中。全内核虽有 858 处 "
-                   "`0x52800017`，但没有可归属 exec_handle_sugid/handle_mac_transition 的唯一调用关系、字符串或寄存器契约，保持 PENDING。"),
-    "sugid_gid": "同上",
-    "sugid_mac": "同上",
-    # DEFINES：已确认的 CRED_SIZE/CRED_AUDIT/TASK_ITK_SPACE/PROC_TASK/PORT_KOBJECT 不再作为聚合 PENDING；仅保留未确认的 sugid 宏
-    "SUGID_PROC": "DEFINES 子项：T7001 为 x19；J71 的 exec_mach_imgact/sugid 入口尚未唯一确认 proc 所在寄存器，保持 PENDING",
-    "SUGID_VATTR": "DEFINES 子项：T7001 为 x20,#0x30（imgp->ip_origvattr）；J71 尚未唯一确认 vattr 读取入口、寄存器和偏移，保持 PENDING",
-    # SYMBOLS（16 未导出）
-    "audit_default_se": "未导出，iOS 17 是否仍有该全局未确认",
-    "ipc_kobject_make_send_lazy_alloc_port": ("J71 无该符号/字符串；ipc_kobject 邻近候选 `0xfffffff0071eea1c`（sub sp,#0x80，"
-                                               "含 ipc_kobject_ops_array 分派与对象引用计数）及 `0xfffffff0071eee24`（sub sp,#0x30，"
-                                               "含对象释放/引用链处理）均可能是相关 ipc_kobject 辅助函数，但未能从调用关系、参数使用或返回值唯一确认哪个是 "
-                                               "make_send_lazy_alloc_port，也无法确认参数寄存器/返回语义，保持 PENDING。"),
-    "ipc_port_lock": ("J71 kernelcache.macho 无 `ipc_port_lock` 符号或字符串；定向核对 ipc_object_copyin/copyout 及其邻近 ipc_kobject 路径时，"
-                      "仅见内联 ldxr/ldaxr + stxr/stlxr 锁序列与其他辅助调用，未发现可归属的 out-of-line 入口，"
-                      "因此地址、入口原指令、参数寄存器和返回语义均缺失，保持 PENDING。"),
-    "ipc_kobject_dealloc_port_and_unlock": "未导出，未定位",
-    "kauth_cred_setresuid": "未导出，未定位",
+# 已确认不存在/不适用：名字 -> 依据。这些不是“还没查”，不在 PENDING 中，也不生成挂钩点。
+# 仍不能确认的项才留在下面的 PENDING。
+UNAVAILABLE = {
+    "cred_create": ("J71 kauth_cred_create 0xfffffff0075f9330 直接从模型 cred +0x80 取 16 字节 audit 模板填栈模型，"
+                    "再调用 kauth_cred_alloc 0xfffffff0075f7d80；没有 T7001 式内联 alloc/写 audit_default_se 的指令序列，"
+                    "旧挂钩点不存在。"),
+    "cred_dup1": ("J71 kauth_cred_update 0xfffffff0075f93c8 使用 derive block（x0=parent cred，x1=block，"
+                  "block+0x10 为 invoke），分配由 kauth_cred_alloc 完成并整体比较/复制 +0x18/+0x80；"
+                  "没有可单独挂钩的 T7001 式 dup 写 cr_audit 序列，旧挂钩点不存在。"),
+    "cred_dup2": ("J71 未定位 T7001 的 kauth_cred_copy_real 式 dup 挂钩点；凭据分配统一由 kauth_cred_alloc "
+                  "0xfffffff0075f7d80 的 SMR 哈希去重/分配处理（audit 在 +0x80 比较并复制），旧挂钩点不存在。"),
+    "iogpu_queue": ("J71 的 AGXCommandQueue 是内部队列类（分配器 0xfffffff00600cb70，实例 vtable 0xfffffff006e18648，"
+                    "对象大小 0x8d8），不是 IOUserClient；无 AGXCommandQueueUserClient/CommandQueueUserClient 字符串，"
+                    "也无 externalMethod 入口。J171 iPadOS 15.7 V2 分支同样不挂 queue。"),
+    "sugid_uid": ("J71 kernelcache 无 exec_handle_sugid/handle_mac_transition/leave_sugid_clear 字符串或符号；"
+                  "exec_mach_imgact 0xfffffff007615b28 的 CFG 片段 0x7615b28..0x76164f4 内 T7001 契约原字 "
+                  "0x52800017/0x52800037 均 0 命中，旧 sugid 入口不存在。"),
+    "sugid_gid": "同 sugid_uid：J71 的 exec 路径无 handle_mac_transition 三条入口。",
+    "sugid_mac": "同 sugid_uid：J71 的 exec 路径无 handle_mac_transition 三条入口。",
+    "SUGID_PROC": "随 sugid_* 挂钩点不存在而不适用：J71 exec 路径没有可确认的 SUGID proc 寄存器契约。",
+    "SUGID_VATTR": "随 sugid_* 挂钩点不存在而不适用：J71 exec 路径没有可确认的 vattr 读取入口/偏移。",
+    "audit_default_se": ("J71 无 audit_default_se 导出/字符串；kauth_cred_create/update 从模型 +0x80 继承 audit，"
+                         "不写该全局。hooks.S 的默认会话改为 NULL 分支（AUDIT_DEFAULT_NULL），不再引用该符号。"),
+    "kauth_cred_setresuid": ("J71 无独立 5 参数 out-of-line 入口；UID 更新内联在 kauth_cred_proc_update 回调 "
+                             "0xfffffff007637308/0xfffffff0076377fc/0xfffffff007637df0（写 model cred "
+                             "+0x18/+0x1c/+0x20/+0x70/+0x74），且 proc_update ABI 为 bool invoke(block,old,model)。"
+                             "旧 setuid.c 的 setresuid 路径不存在，已由 NO_SUGID_HOOKS 关闭。"),
 }
+
+# 仍待验证：名字 -> 缺少的证据
+PENDING = {}
 
 
 # T7001 表里有、但共用源文件（xnu/*.c、hooks.S）不引用的符号：grep 无引用，链接不需要，不填
