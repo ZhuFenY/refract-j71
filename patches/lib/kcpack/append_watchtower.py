@@ -35,6 +35,10 @@ def biggest_octet(path):
     return max(octs, key=len)
 
 def watchtower(payload):
+    if payload[:4] == b"bvx2":
+        # iOS 17 (J71/T8010) KC 载荷是 LZFSE，EOS (bvx$) 在载荷末尾，无 watchtower 尾部
+        assert payload[-4:] == b"bvx$", "LZFSE 载荷末尾不是 EOS"
+        return b""
     assert payload[:8] == b"complzss", "原载荷不是 complzss"
     csize = struct.unpack(">I", payload[16:20])[0]
     tail = payload[0x180 + csize:]

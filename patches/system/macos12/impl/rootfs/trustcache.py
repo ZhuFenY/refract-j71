@@ -32,8 +32,14 @@ def im4p_payload(data):
 
 def stock(ctx):
     profile = ctx.t["source_profiles"][ctx.t["userland"]]
-    with zipfile.ZipFile(Path(IPSW_DIR) / profile["ipsw"]) as z:
-        raw = im4p_payload(z.read(f"Firmware/{profile['rootfs_entry']}.trustcache"))
+    entry = f"{profile['rootfs_entry']}.trustcache"
+    cached = Path(IPSW_DIR) / "cache" / entry
+    if cached.is_file():
+        # cache-only 输入：完整 IPSW 已删时，可只保留从 IPSW 提取的 trustcache 条目
+        raw = im4p_payload(cached.read_bytes())
+    else:
+        with zipfile.ZipFile(Path(IPSW_DIR) / profile["ipsw"]) as z:
+            raw = im4p_payload(z.read(f"Firmware/{entry}"))
     version, = struct.unpack_from("<I", raw, 0)
     count, = struct.unpack_from("<I", raw, 20)
     if version != 1 or len(raw) != 24 + count * 22:

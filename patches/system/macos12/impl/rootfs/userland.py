@@ -38,6 +38,29 @@ EXCLUDE = (
 
 MAGICS = (b"\xcf\xfa\xed\xfe", b"\xca\xfe\xba\xbe", b"\xca\xfe\xba\xbf")
 
+# 非 root 构建时，owners-on 挂载里 root 属主的 setuid/0700 文件不可读（如 usr/bin/sudo）。
+# 回退源是同一 DMG 克隆体的 owners-off 挂载（属主变当前用户，owner 读权限生效），
+# 由 build() 在需要时挂上、结束后卸掉；root 构建时为 None，行为不变。
+_FALLBACK_SRC = None
+
+
+def _read_rel(src, rel):
+    try:
+        return (Path(src) / rel).read_bytes()
+    except PermissionError:
+        if _FALLBACK_SRC is None:
+            raise
+        return (Path(_FALLBACK_SRC) / rel).read_bytes()
+
+
+def _open_rel(src, rel):
+    try:
+        return open(Path(src) / rel, "rb")
+    except PermissionError:
+        if _FALLBACK_SRC is None:
+            raise
+        return open(Path(_FALLBACK_SRC) / rel, "rb")
+
 
 def out_dir(ctx):
     return Path(ctx.wk("macos-userland"))
@@ -160,13 +183,20 @@ def _machos(src):
                 continue
             if not stat.S_ISREG(st.st_mode) or st.st_size < 4096:
                 continue
-            with open(path, "rb") as f:
-                if f.read(4) in MAGICS:
-                    yield os.path.join(rel_root, name), st
+            try:
+                with _open_rel(src, os.path.join(rel_root, name)) as f:
+                    magic = f.read(4)
+            except PermissionError:
+                # owners-off 回退也读不了（如 visudo 0111）：非 root 构建跳过改写，
+                # 系统卷保留原文件；root 构建不受影响
+                log.log(f"用户态改写层：无读权限，跳过 {os.path.join(rel_root, name)}")
+                continue
+            if magic in MAGICS:
+                yield os.path.join(rel_root, name), st
 
 
 def _one(src, out, rel, st):
-    data = arm64e.thin_arm64e((src / rel).read_bytes())
+    data = arm64e.thin_arm64e(_read_rel(src, rel))
     if data is None:
         return rel, None, None, True
     fixup = FIXUPS.get(rel)
@@ -177,7 +207,10 @@ def _one(src, out, rel, st):
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_bytes(data)
     os.chmod(target, stat.S_IMODE(st.st_mode))
-    return rel, stats, hashes, _recompress(src / rel, target)
+    origin = src / rel
+    if not os.access(origin, os.R_OK) and _FALLBACK_SRC is not None:
+        origin = Path(_FALLBACK_SRC) / rel
+    return rel, stats, hashes, _recompress(origin, target)
 
 
 # SSH 登录用的 sshd 副本：带 rootless.install(.heritable)，会话及子进程能改带 restricted 标志的系统文件
@@ -271,6 +304,42 @@ def build(ctx):
     log.log("改写 arm64e Mach-O…")
     total, skipped = {}, []
     rows = [(h, 2) for h in hashes]
+    fallback = _mount_fallback(ctx, out)
+    try:
+        return _build_machos(ctx, src, out, report, dsc_stats, rows, total, skipped, mismatch)
+    finally:
+        _unmount_fallback(fallback)
+
+
+def _mount_fallback(ctx, out):
+    """非 root 时挂 DMG 克隆体的 owners-off 副本作不可读文件的回退源；返回清理信息或 None。"""
+    global _FALLBACK_SRC
+    if os.geteuid() == 0 or os.uname().sysname != "Darwin":
+        return None
+    dmg = ctx.rootfs_dmg(ctx.t["userland"])
+    clone = out.parent / "macos-rootfs-clone.dmg"
+    mountpoint = out.parent / "mounts-mac-ownersoff"
+    subprocess.run(["cp", "-c", dmg, str(clone)], check=True)
+    mountpoint.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["hdiutil", "attach", "-readonly", "-owners", "off", "-nobrowse",
+                    "-noverify", "-mountpoint", str(mountpoint), str(clone)],
+                   check=True, capture_output=True)
+    _FALLBACK_SRC = str(mountpoint)
+    log.log("非 root 构建：已挂 owners-off 回退源读取 setuid/0700 文件")
+    return mountpoint, clone
+
+
+def _unmount_fallback(fallback):
+    global _FALLBACK_SRC
+    if fallback is None:
+        return
+    mountpoint, clone = fallback
+    _FALLBACK_SRC = None
+    subprocess.run(["hdiutil", "detach", str(mountpoint)], capture_output=True)
+    clone.unlink(missing_ok=True)
+
+
+def _build_machos(ctx, src, out, report, dsc_stats, rows, total, skipped, mismatch):
     with ThreadPoolExecutor(os.cpu_count()) as pool:
         for rel, stats, cds, same in pool.map(lambda item: _one(src, out, *item), _machos(src)):
             if stats is None:

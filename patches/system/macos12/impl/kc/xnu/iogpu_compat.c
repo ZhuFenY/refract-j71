@@ -98,8 +98,10 @@ _Static_assert(__builtin_offsetof(struct IOExternalMethodArguments, structureOut
 #define SEL_DIRTY_PROCESS 0xb                   /* macOS shared：process_dirty_commands */
 #define QUEUE_METHODS     6                     /* iOS IOAccelCommandQueue2 Dispatch[6]，macOS 同号 */
 
+#ifndef IOGPU_FAMILY_V2
 /* macOS IOAccelDevice2::sDeviceMethods -> iOS IOExternalMethod[8]（3 get_surface_info、4 set_stereo 没有） */
 static const uint8_t device_map[] = { 0, 1, 2, NONE, NONE, 3, 4, 5, 6, 7 };
+#endif
 #ifdef IOGPU_FAMILY_V2
 /* J71（iPadOS 17.7）：AGXDeviceUserClient 父类 IOGPUDeviceUserClient，挂 AGX externalMethod 入口
  * 0xfffffff00600cf54（0x107/0x108 特判之前）翻译 w1。AGX 16 项私有方法三代序号对齐、仅基址不同：

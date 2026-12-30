@@ -108,6 +108,9 @@ SPAWN = dict(next=0xfffffff00761b358, next_word=0x910006d6,
              precheck_default=0xfffffff00761b26c,
              precheck_continue=0xfffffff00761b214)
 
+DIGITAL_COLOR_ID = 1
+DIGITAL_TIMING_ID = 1
+
 DEFINES = {
     "SEMEXIT_PROC": "x20",         # proc_exit 入口 mov x20, x0；到 0xfffffff007622624 前未重写
     "EXEC_PROC": "x20",            # exec_mach_imgact：到 0xfffffff0076164f4 前 x20 = proc（CFG 核对）
@@ -128,6 +131,17 @@ DEFINES = {
     "NO_SUGID_HOOKS": "1",          # J71 无 exec_handle_sugid/handle_mac_transition 挂钩点；守卫 hooks.S 与 setuid.c
     "AUDIT_DEFAULT_NULL": "1",      # J71 无可引用的 audit_default_se；audit_session.c 以 NULL 代替默认会话
     "CLCD_SWAP_V2": "1",            # J71 swap 记录 0x508：hooks.S/iogpu_compat.c 走 C 转换形态；T7001 不定义
+    # uu_flag 在 thread（tpidr_el1）+0x5d0：__pthread_testcancel(1) 内联多处实证，如
+    # 0xfffffff007624c80 mrs x8,tpidr_el1; ldr w9,[x8,#0x5d0]; and w10,w9,#0xfffffffb（清 UT_NOTCANCELPT）;
+    # str w10,[x8,#0x5d0]; and w8,w9,#0x38; cmp w8,#8（UT_CANCEL|CANCELED|DISABLE 仅 CANCEL 时 EINTR）。
+    # 同形态见 0x76254e4、0x7603180、0x75ff814。T7001 为 0x5f8，不照搬。
+    "UTHREAD_UU_FLAG": "0x5d0",
+    # ADBE 数字输出模式 ID 由 refract 注入 personality 时自定（J71 原生 personality
+    # AppleADBE0-8970X 无 TimingElements/ColorElements，kernelcache xml 实测 0 命中）；
+    # kc/adbe_digital_modes.py 注入的元素 ID 与 hooks.S getBlock/setmode 必须一致，
+    # 故两处共用 DIGITAL_* 常量。值 1 是自选标识，不是硬件 ID，未照搬 T7001 证据。
+    "ADBE_COLOR_ID": str(DIGITAL_COLOR_ID),
+    "ADBE_TIMING_ID": str(DIGITAL_TIMING_ID),
 }
 
 # 宿主内部函数/数据。导出的也列在这里以便 FINGERPRINTS 核对。
@@ -141,6 +155,10 @@ SYMBOLS = {
     "nvram_perm_default": 0xfffffff00716ea88,       # 表尾 {NULL, FullAccess=0x40}
     # sysent[412].sy_call：取 fd/iovp/iovcnt 后直接 b 共享 writev 实现（sysent[121] writev 先做取消点检查再进同一实现）
     "writev_nocancel": 0xfffffff00766af30,
+    # unix_syscall_return(error)：紧跟 unix_syscall 返回值处理 helper 0x7749000 之后；
+    # 36 处 mov w0,#EINTR; bl 此处（取消点返回）；内部以 error 调 helper 写 rval、
+    # 清 uu_flag(+0x5d0) UT_NOTCANCELPT、尾调 thread_exception_return 0x733b004 不返回。
+    "unix_syscall_return": 0xfffffff007749168,
     # ipc_object_copyin：posix_spawn AU_SESSION 路径调用，入口/参数表/返回语义见 FINGERPRINTS
     "ipc_object_copyin": 0xfffffff0071ea194,
     # ipc_object_copyout：紧邻 copyin 的 J71 xnu-10063 实现，参数/输出槽/返回见 FINGERPRINTS
@@ -340,7 +358,7 @@ FINGERPRINTS = {
     0xfffffff005cf4d00: 0xaa0003e8,        # mov x8, x0
     0xfffffff005cf4d04: 0x52800020,        # mov w0, #1
     0xfffffff005cf4d08: 0x2a0103e9,        # mov w9, w1
-    0xfffffff005cf4d0c: 0xd0ffbb0a,        # adrp x10, 0xfffffff005456000（BlockType 分发表）
+    0xfffffff005cf4d0c: 0xd0ffbb0a,        # adrp x10, 0xfffffff005456000（BlockType 分发表；见 PRELINK_ADRP）
     0xfffffff005cf4d10: 0x91331d4a,        # add x10, x10, #0xcc7
     0xfffffff005cf4d14: 0x1000008b,        # adr x11, 0xfffffff005cf4d24
     0xfffffff005cf4d18: 0x3869694c,        # ldrb w12, [x10, x9]
@@ -605,14 +623,48 @@ PENDING = {}
 
 
 # T7001 表里有、但共用源文件（xnu/*.c、hooks.S）不引用的符号：grep 无引用，链接不需要，不填
-UNUSED = {"unix_syscall_return"}
+UNUSED = set()  # unix_syscall_return 已确认并入 SYMBOLS（sysv_msg 取消点引用）
+
+
+# 指向 __PRELINK_TEXT 的 adrp 指纹：va -> 原生内核的目标页。kc.macos_kextport 的
+# kc_expand 把 __PRELINK_TEXT 整体下移 N 并合法重写 kext 代码里指向该段的 adrp
+# （配对 add 的页内偏移不变），构建时 verify 面对的是扩容后的内核，这条指令的
+# 编码随移位量变化（实测 N=0x2fc000 时 0xd0ffbb0a -> 0xd0ffa32a，分发表内容
+# 在新地址逐字节一致）。verify 按段头里 __PRELINK_TEXT 的实际起点重算期望编码，
+# 未扩容（原生内核/check_sites）时移位为 0、期望即原字；其余指纹仍逐字核对。
+PRELINK_ADRP = {0xfffffff005cf4d0c: 0xfffffff005456000}
+_ORIG_PRELINK_TEXT = 0xfffffff005364000
+
+
+def _prelink_text_shift(data):
+    """__PRELINK_TEXT 相对原生起点的下移量（未扩容为 0）；解析 Mach-O 段命令。"""
+    import struct
+    ncmds = struct.unpack_from("<I", data, 16)[0]
+    off = 32
+    for _ in range(ncmds):
+        cmd, length = struct.unpack_from("<II", data, off)
+        if cmd == 0x19 and data[off + 8:off + 24].rstrip(bytes([0])) == b"__PRELINK_TEXT":
+            vmaddr = struct.unpack_from("<Q", data, off + 24)[0]
+            return _ORIG_PRELINK_TEXT - vmaddr
+        off += length
+    raise ValueError("T8010 xnu_sites：找不到 __PRELINK_TEXT 段")
+
+
+def _adrp_word(va, rd, target_page):
+    imm = (target_page - (va & ~0xFFF)) >> 12
+    return 0x90000000 | ((imm & 3) << 29) | (((imm >> 2) & 0x7FFFF) << 5) | rd
 
 
 def verify(data, word):
     """逐字核对 FINGERPRINTS 与 SITES/WORDS 原指令；data 为内核字节，word(va) 读一条指令。"""
     if KERNEL_VERSION not in data:
         raise ValueError("T8010 xnu_sites：宿主内核版本串不符")
+    shift = None
     for va, expect in FINGERPRINTS.items():
+        if va in PRELINK_ADRP:
+            if shift is None:
+                shift = _prelink_text_shift(data)
+            expect = _adrp_word(va, expect & 0x1F, PRELINK_ADRP[va] - shift)
         got = word(va)
         if got != expect:
             raise ValueError(f"T8010 xnu_sites：FINGERPRINT @ {va:#x} 期望 {expect:#010x}，实际 {got:#010x}")
